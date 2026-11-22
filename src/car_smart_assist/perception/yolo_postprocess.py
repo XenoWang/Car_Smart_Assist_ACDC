@@ -138,8 +138,15 @@ def calibration_identity(root: Path, cfg, names, checkpoint=None, manifest=None)
     ]
     if manifest_names != names:
         raise ValueError("Detection model/data class IDs or names differ")
+    from car_smart_assist.config.detection import tiny_calibration_contract, normalize_classification_loss
+    objective = tiny_calibration_contract(cfg)
+    recipe = normalize_classification_loss(cfg.get("classification_loss"))
+    if (objective or recipe["mode"] != "bce") and not manifest.get("joint_supervision"):
+        raise ValueError("Obstacle calibration requires joint ROI supervision")
     args = cfg["inference"]
     return {
+        **({"tiny_obstacle_objective": objective} if objective else {}),
+        **({"training_classification_loss": recipe} if recipe["mode"] != "bce" else {}),
         "schema_version": YOLO_CALIBRATION_SCHEMA_VERSION,
         "postprocess_version": YOLO_POSTPROCESS_VERSION,
         "mode": YOLO_LOCKED_MODE,
@@ -164,8 +171,8 @@ def calibration_identity(root: Path, cfg, names, checkpoint=None, manifest=None)
 
 def validate_calibration(payload, identity, names):
     if not isinstance(payload, dict) or any(
-        payload.get(key) != value for key, value in identity.items()
-    ):
+        payload.get(key) != identity.get(key) for key in ("tiny_obstacle_objective", "training_classification_loss")
+    ) or any(payload.get(key) != value for key, value in identity.items()):
         raise ValueError(
             "Detection calibration identity/settings changed or format is obsolete; "
             "recalibrate first"

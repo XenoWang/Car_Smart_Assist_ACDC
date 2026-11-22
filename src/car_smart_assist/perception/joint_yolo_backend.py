@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from inspect import signature
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -19,7 +20,7 @@ from car_smart_assist.perception.joint_yolo import (
     preserve_classification_outputs,
 )
 from car_smart_assist.perception.yolo_training import detection_trainer_for_resume
-from car_smart_assist.config.detection import YOLO_AP_MODE, validate_joint_dataset_options
+from car_smart_assist.config.detection import YOLO_AP_MODE, normalize_classification_loss, validate_joint_dataset_options
 from car_smart_assist.perception.yolo_postprocess import postprocess_detection
 
 # 导入 Ultralytics 时会初始化 settings，这份初始化要留在项目里。
@@ -149,6 +150,10 @@ class JointMetrics(DetMetrics):
         )
         for source, scores in sources.items():
             result.update({f"{source}/{key}": value for key, value in scores.items()})
+        if hasattr(self, "tiny_obstacle"):
+            result["fitness"] = self.tiny_obstacle["ap50"]
+            result["tiny_obstacle/ap50"] = self.tiny_obstacle["ap50"]
+            result["tiny_obstacle/recall"] = self.tiny_obstacle["recall"]
         return result
 
 
@@ -269,6 +274,9 @@ class JointValidator(DeploymentValidator):
 
 
 def joint_trainer(resume_state, foreground_exclusive=True, *, selection_contract, validated_data=None):
+    classification_loss = normalize_classification_loss(selection_contract.get("training_classification_loss"))
+    if classification_loss["mode"] != "bce" and selection_contract.get("joint_selection") is None:
+        raise ValueError("Obstacle VFL requires a joint model-selection contract")
     base = detection_trainer_for_resume(resume_state, selection_contract, validated_data=validated_data)
 
     class Trainer(base):
@@ -319,21 +327,50 @@ def joint_trainer(resume_state, foreground_exclusive=True, *, selection_contract
             model.joint_detection = True
             model.joint_obstacle_class = manifest["known_class_count"]
             model.joint_foreground_exclusive = foreground_exclusive
+            if classification_loss["mode"] != "bce" and (known_classes != 8 or
+                    [item["name"] for item in manifest["classes"]][8:] != ["road_obstacle"]):
+                raise ValueError("Obstacle VFL requires the declared ninth obstacle class")
+            model.joint_classification_loss = dict(classification_loss)
             return model
 
         def set_model_attributes(self):
             super().set_model_attributes()
+            self.model.joint_classification_loss = dict(classification_loss)
             self.model.criterion = JointDetectionLoss(
-                self.model, self.model.joint_obstacle_class, self.model.joint_foreground_exclusive
+                self.model, self.model.joint_obstacle_class, self.model.joint_foreground_exclusive,
+                classification_loss=classification_loss,
             )
 
         def get_validator(self):
             self.loss_names = "box_loss", "cls_loss", "dfl_loss"
-            return JointValidator(
+            validator = JointValidator
+            if selection_contract.get("tiny_obstacle"):
+                from car_smart_assist.perception.tiny_obstacle import tiny_validator
+                validator = tiny_validator(validator, selection_contract["tiny_obstacle"])
+            return validator(
                 self.test_loader,
                 save_dir=self.save_dir,
                 args=self.validation_args(),
                 _callbacks=self.callbacks,
             )
+
+        def preprocess_batch(self, batch):
+            if selection_contract.get("tiny_obstacle"):
+                if not hasattr(self, "_experiment_order"):
+                    self._experiment_order = hashlib.sha256()
+                    self._experiment_counts = {"images": 0, "batches": 0, "optimizer_updates": 0}
+                    self.optimizer.register_step_post_hook(self._count_experiment_update)
+                paths = list(batch["im_file"])
+                self._experiment_order.update(json.dumps(paths, ensure_ascii=False).encode("utf-8") + b"\n")
+                self._experiment_counts["images"] += len(paths)
+                self._experiment_counts["batches"] += 1
+            return super().preprocess_batch(batch)
+
+        def _count_experiment_update(self, optimizer, args, kwargs):
+            self._experiment_counts["optimizer_updates"] += 1
+
+        def experiment_receipt(self):
+            return {**self._experiment_counts, "order_sha256": self._experiment_order.hexdigest(),
+                    "scope": "this training invocation"}
 
     return Trainer

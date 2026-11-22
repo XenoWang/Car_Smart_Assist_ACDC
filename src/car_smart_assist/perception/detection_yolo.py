@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from car_smart_assist.advisory.schema import PerceptionResult, TargetObject
-from car_smart_assist.config.detection import YOLO_AGNOSTIC_NMS, resolve_yolo_device
+from car_smart_assist.config.detection import YOLO_AGNOSTIC_NMS, resolve_yolo_device, validate_classification_checkpoint
 from car_smart_assist.data.image_input import ImageInput, to_rgb_uint8
 from car_smart_assist.perception.yolo_postprocess import (
     calibration_path, detection_predictor_class, load_calibration,
@@ -51,6 +51,7 @@ def load_yolo_model(project_root: Path, checkpoint: Path):
 
 class YoloDetectionPredictor:
     def __init__(self, model, cfg: dict[str, Any], project_root: Path) -> None:
+        validate_classification_checkpoint(getattr(model, "model", None), cfg)
         self.model = model
         self.cfg = cfg
         self.device = resolve_yolo_device(cfg["device"])

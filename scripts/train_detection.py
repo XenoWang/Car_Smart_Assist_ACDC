@@ -21,6 +21,7 @@ from car_smart_assist.utils.stop import STOP_EXIT_CODE, StopController  # noqa: 
 
 from car_smart_assist.config.detection import (  # noqa: E402
     load_yolo_config,
+    tiny_obstacle_settings,
     resolve_yolo_device,
     validate_joint_dataset_options,
     yolo_model_selection_contract,
@@ -400,6 +401,8 @@ def main() -> int:
                     ).items()
                 },
             }
+            if tiny_obstacle_settings(cfg) is not None and not final_state.get("manual_stop", False):
+                summary["experiment_budget"] = model.trainer.experiment_receipt()
             (run / "validation_summary.json").write_text(
                 json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
             )

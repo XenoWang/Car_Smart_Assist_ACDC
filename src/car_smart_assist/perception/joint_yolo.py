@@ -7,12 +7,25 @@ from torch import nn
 from torch.nn import functional as F
 
 
+from car_smart_assist.config.detection import normalize_classification_loss
+
+
+def _loss_recipe(value):
+    if value is not None and (not isinstance(value, dict) or "mode" not in value):
+        raise ValueError("Low-level classification_loss requires an explicit mode or None")
+    return normalize_classification_loss(value)
+
+
 class MaskedClassificationLoss(nn.Module):
-    def __init__(self, foreground_exclusive=True):
+    def __init__(self, foreground_exclusive=True, *, classification_loss=None, obstacle_class=None):
         super().__init__()
         self.valid = None
         self.weights = None
         self.foreground_exclusive = foreground_exclusive
+        self.classification_loss = _loss_recipe(classification_loss)
+        if self.classification_loss["mode"] != "bce" and (type(obstacle_class) is not int or obstacle_class != 8):
+            raise ValueError("Obstacle VFL requires obstacle_class=8")
+        self.obstacle_class = obstacle_class
 
     def forward(self, predictions, targets):
         if self.valid is None:
@@ -25,19 +38,36 @@ class MaskedClassificationLoss(nn.Module):
             # 未标注背景位置仍由来源／ROI限制监督；正样本位置可监督其他类别为负。
             positives = positives.any(dim=-1, keepdim=True)
         allowed = self.valid | positives
-        return (
-            F.binary_cross_entropy_with_logits(predictions, targets, reduction="none")
-            * allowed
-            * self.weights
-        )
+        loss = F.binary_cross_entropy_with_logits(predictions, targets, reduction="none")
+        recipe = getattr(self, "classification_loss", None)
+        if recipe is not None and recipe["mode"] != "bce":
+            if predictions.shape[-1] != 9 or self.obstacle_class != 8:
+                raise ValueError("Obstacle VFL requires nine logits with obstacle index 8")
+            # Keep the other eight BCE elements exactly as computed above.
+            # q remains the existing TAL soft target, not a pure-IoU reassignment.
+            with torch.autocast(device_type=predictions.device.type, enabled=False):
+                logits = predictions[..., 8:9]
+                if logits.dtype in (torch.float16, torch.bfloat16):
+                    logits = logits.float()
+                quality = targets[..., 8:9].to(dtype=logits.dtype)
+                weight = torch.where(quality > 0, quality,
+                                     recipe["alpha"] * logits.sigmoid().pow(recipe["gamma"]))
+                obstacle_loss = F.binary_cross_entropy_with_logits(logits, quality, reduction="none") * weight
+                loss = torch.cat((loss[..., :8], obstacle_loss), dim=-1)
+        return loss * allowed * self.weights
 
 
 class JointDetectionLoss:
-    def __init__(self, model, obstacle_class, foreground_exclusive=True):
+    def __init__(self, model, obstacle_class, foreground_exclusive=True, *, classification_loss=None):
+        recipe = _loss_recipe(classification_loss)
+        if recipe["mode"] != "bce" and (type(obstacle_class) is not int or obstacle_class != 8):
+            raise ValueError("Obstacle VFL requires obstacle_class=8")
         from ultralytics.utils.loss import v8DetectionLoss
 
         self.base = v8DetectionLoss(model)
-        self.base.bce = MaskedClassificationLoss(foreground_exclusive)
+        self.base.bce = MaskedClassificationLoss(
+            foreground_exclusive, classification_loss=recipe, obstacle_class=obstacle_class
+        )
         self.obstacle_class = obstacle_class
 
     def __call__(self, predictions, batch):
