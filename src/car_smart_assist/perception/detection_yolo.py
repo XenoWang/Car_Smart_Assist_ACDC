@@ -51,6 +51,10 @@ def load_yolo_model(project_root: Path, checkpoint: Path):
 
 class YoloDetectionPredictor:
     def __init__(self, model, cfg: dict[str, Any], project_root: Path) -> None:
+        if cfg.get("tiny_obstacle") is not None or getattr(getattr(model,"model",None),"p2_version",None) is not None:
+            from car_smart_assist.config.detection import tiny_obstacle_settings
+            from car_smart_assist.perception.yolo_p2 import validate_inference
+            validate_inference(getattr(model,"model",None),tiny_obstacle_settings(cfg))
         self.model = model
         self.cfg = cfg
         self.device = resolve_yolo_device(cfg["device"])

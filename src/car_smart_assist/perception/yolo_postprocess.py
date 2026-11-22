@@ -138,8 +138,13 @@ def calibration_identity(root: Path, cfg, names, checkpoint=None, manifest=None)
     ]
     if manifest_names != names:
         raise ValueError("Detection model/data class IDs or names differ")
+    from car_smart_assist.config.detection import tiny_calibration_contract
+    objective=tiny_calibration_contract(cfg)
+    if objective and not manifest.get("joint_supervision"):
+        raise ValueError("Tiny-obstacle calibration requires joint ROI supervision")
     args = cfg["inference"]
     return {
+        **({"tiny_obstacle_objective":objective} if objective else {}),
         "schema_version": YOLO_CALIBRATION_SCHEMA_VERSION,
         "postprocess_version": YOLO_POSTPROCESS_VERSION,
         "mode": YOLO_LOCKED_MODE,
@@ -163,7 +168,7 @@ def calibration_identity(root: Path, cfg, names, checkpoint=None, manifest=None)
 
 
 def validate_calibration(payload, identity, names):
-    if not isinstance(payload, dict) or any(
+    if not isinstance(payload, dict) or payload.get("tiny_obstacle_objective") != identity.get("tiny_obstacle_objective") or any(
         payload.get(key) != value for key, value in identity.items()
     ):
         raise ValueError(

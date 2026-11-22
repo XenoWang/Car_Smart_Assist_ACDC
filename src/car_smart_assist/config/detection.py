@@ -20,13 +20,39 @@ YOLO_SWEEP_CONFIDENCE = 0.001
 YOLO_MAX_NMS = 30000
 YOLO_MAX_WH = 7680
 YOLO_AGNOSTIC_NMS = False
+P2_VERSION = "yolo11n_append_p2_v1"
+
+
+def tiny_obstacle_settings(cfg):
+    entry = cfg.get("tiny_obstacle")
+    if entry is None:
+        return None
+    if not isinstance(entry, dict) or set(entry) != {"architecture", "fp_per_image"}:
+        raise ValueError("tiny_obstacle requires architecture and fp_per_image")
+    budget = entry["fp_per_image"]
+    if entry["architecture"] not in ("p3_p5", "p2_p5"):
+        raise ValueError("Unsupported tiny-obstacle architecture")
+    if isinstance(budget, bool) or not isinstance(budget, (int,float)) or not math.isfinite(budget) or budget < 0:
+        raise ValueError("fp_per_image must be finite and nonnegative")
+    return {"architecture":entry["architecture"],"version":P2_VERSION,"fp_per_image":float(budget),
+            "tiny_area":256,"iou":0.5,"selection":"tiny_obstacle_ap50_score_greedy_v1"}
+
+
+def tiny_calibration_contract(cfg):
+    settings=tiny_obstacle_settings(cfg)
+    return {"version":1,"fp_per_image":settings["fp_per_image"],"tiny_area":256,"iou":.5,
+            "matching":"score_greedy","threshold_rule":"max_tiny_recall_min_fp_high_threshold"} if settings else None
 
 
 def yolo_model_selection_contract(cfg, manifest):
     """选best的AP口径；部署操作点阈值不参与扫分。"""
     inference = cfg["inference"]
     joint = bool(manifest.get("joint_supervision"))
+    tiny=tiny_obstacle_settings(cfg)
+    if tiny and not joint:
+        raise ValueError("Tiny-obstacle experiments require joint ROI supervision")
     return {
+        **({"tiny_obstacle":tiny} if tiny else {}),
         "schema_version": 1,
         "postprocess_version": YOLO_POSTPROCESS_VERSION,
         "ap_mode": YOLO_AP_MODE,
@@ -40,7 +66,7 @@ def yolo_model_selection_contract(cfg, manifest):
         "class_selection": "original_best_class_only",
         "threshold_comparison": ">=",
         "task": "detect",
-        "fitness": "0.1*mAP50+0.9*mAP50_95",
+        "fitness": "tiny_obstacle/ap50" if tiny else "0.1*mAP50+0.9*mAP50_95",
         "joint_selection": {
             "known_class_count": manifest["known_class_count"],
             "source_weights": dict(manifest["source_weights"]),
@@ -88,6 +114,7 @@ def load_yolo_config(path: Path) -> dict[str, Any]:
         extra = train.get("resume_extra_epochs")
         if extra is not None and (type(extra) is not int or extra <= 0):
             raise ValueError("YOLO resume_extra_epochs must be null or a positive integer")
+        tiny_obstacle_settings(cfg)
         inference = cfg["inference"]
         for name in ("imgsz", "max_det"):
             if type(inference[name]) is not int or inference[name] <= 0:

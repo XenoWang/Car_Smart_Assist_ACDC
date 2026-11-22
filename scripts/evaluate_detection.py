@@ -19,6 +19,7 @@ from car_smart_assist.config.detection import (  # noqa: E402
     YOLO_PROPOSAL_MODE,
     YOLO_SWEEP_CONFIDENCE,
     load_yolo_config,
+    tiny_obstacle_settings,
     resolve_yolo_device,
 )
 from car_smart_assist.data.joint_paths import detection_data_scope  # noqa: E402
@@ -89,6 +90,7 @@ def main() -> int:
     root = Path(__file__).resolve().parents[1]
     try:
         cfg = load_yolo_config(root / args.config)
+        tiny = tiny_obstacle_settings(cfg)
         if args.device is not None:
             cfg["device"] = args.device
         if args.use_deployment_calibration and args.split == "calibration":
@@ -128,6 +130,9 @@ def main() -> int:
             joint_data_config=args.joint_data_config or cfg.get("joint_data_config"), directory=output,
         ) as (data, manifest, _counts):
             model = load_yolo_model(root, checkpoint)
+            if tiny is not None or getattr(getattr(model,"model",None),"p2_version",None) is not None:
+                from car_smart_assist.perception.yolo_p2 import validate_inference
+                validate_inference(getattr(model,"model",None),tiny)
             names = ordered_class_names(model.names)
             identity = calibration_identity(root, cfg, model.names, checkpoint, manifest)
             confidence = float(cfg["inference"]["confidence"])
@@ -149,6 +154,9 @@ def main() -> int:
             )
 
             base = JointValidator if manifest.get("joint_supervision") else DeploymentValidator
+            if tiny:
+                from car_smart_assist.perception.tiny_obstacle import tiny_validator
+                base = tiny_validator(base,tiny)
             diagnostics = None
             if args.diagnostics:
                 from car_smart_assist.perception.detection_diagnostics import DetectionDiagnostics
@@ -193,7 +201,15 @@ def main() -> int:
                     sweep, names, cfg["inference"]["confidence"],
                     bool(manifest.get("joint_supervision")),
                 )
+                if tiny:
+                    from car_smart_assist.perception.tiny_obstacle import calibration_threshold
+                    thresholds["road_obstacle"]=calibration_threshold(sweep.tiny_obstacle)
+                    threshold_sources["road_obstacle"]="tiny_obstacle_fp_budget_v1"
             locked = validate(YOLO_LOCKED_MODE, confidence, thresholds)
+            if tiny and args.split=="calibration":
+                measured=locked.tiny_obstacle
+                if measured["false_positives"]>measured["fp_limit"]:
+                    raise ValueError("Locked obstacle calibration exceeds the requested FP budget")
             operating = locked.operating_iou50
             per_class = operating["per_class"]
             for name in names:
@@ -229,7 +245,8 @@ def main() -> int:
                 "per_class_operating_iou50": per_class,
                 "image_count": sum(row["split"] == args.split for row in manifest["images"]),
                 "threshold_selection_scope": (
-                    "existing matching deployment calibration" if args.use_deployment_calibration
+                    "obstacle ROI FP budget; other classes use F1 proposal curves" if tiny and args.split=="calibration"
+                    else "existing matching deployment calibration" if args.use_deployment_calibration
                     else "config" if args.split == "val"
                     else "F1 proposal curves; not a global optimum under formal budgets"
                 ),
@@ -238,6 +255,9 @@ def main() -> int:
                     if manifest.get("joint_supervision") else "Exported annotated classes"
                 ),
             }
+            if tiny:
+                report["tiny_obstacle_metrics"]={"sweep":sweep.tiny_obstacle,"locked":locked.tiny_obstacle,
+                                                "threshold_source":report["threshold_source"]}
             if args.split != "calibration":
                 # 顶层AP仅来自正式预算的ap_sweep，不能把锁定阈值后的AP当常规mAP。
                 report.update(

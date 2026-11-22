@@ -149,6 +149,10 @@ class JointMetrics(DetMetrics):
         )
         for source, scores in sources.items():
             result.update({f"{source}/{key}": value for key, value in scores.items()})
+        if hasattr(self, "tiny_obstacle"):
+            result["fitness"] = self.tiny_obstacle["ap50"]
+            result["tiny_obstacle/ap50"] = self.tiny_obstacle["ap50"]
+            result["tiny_obstacle/recall"] = self.tiny_obstacle["recall"]
         return result
 
 
@@ -329,7 +333,11 @@ def joint_trainer(resume_state, foreground_exclusive=True, *, selection_contract
 
         def get_validator(self):
             self.loss_names = "box_loss", "cls_loss", "dfl_loss"
-            return JointValidator(
+            validator = JointValidator
+            if selection_contract.get("tiny_obstacle"):
+                from car_smart_assist.perception.tiny_obstacle import tiny_validator
+                validator = tiny_validator(validator, selection_contract["tiny_obstacle"])
+            return validator(
                 self.test_loader,
                 save_dir=self.save_dir,
                 args=self.validation_args(),
