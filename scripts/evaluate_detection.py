@@ -96,17 +96,25 @@ def main() -> int:
             cfg["device"] = args.device
         if args.use_deployment_calibration and args.split == "calibration":
             raise ValueError("--use-deployment-calibration requires val or test")
-        if args.diagnostics or args.use_deployment_calibration:
+        if args.imgsz is not None and (args.split != "val" or args.imgsz <= 0):
+            raise ValueError("--imgsz is positive and only available for val comparisons")
+        size_comparison = args.imgsz is not None and args.imgsz != cfg["inference"]["imgsz"]
+        requested_output = None
+        if size_comparison or args.diagnostics or args.use_deployment_calibration:
             if args.output_dir is None:
+                if size_comparison:
+                    raise ValueError("A non-default --imgsz requires a new independent --output-dir")
                 raise ValueError("Baseline diagnostics require a new independent --output-dir")
             requested_output = (root / args.output_dir).resolve()
+            if size_comparison:
+                formal_reports = calibration_path(root, cfg).parent.resolve()
+                if requested_output.is_relative_to(formal_reports) or formal_reports.is_relative_to(requested_output):
+                    raise ValueError("A non-default --imgsz requires an output directory separate from formal reports")
             if requested_output.exists():
                 raise FileExistsError(f"Baseline output already exists: {requested_output}")
             if args.split == "calibration":
                 raise ValueError("Diagnostics must not select calibration thresholds")
         if args.imgsz is not None:
-            if args.split != "val" or args.imgsz <= 0:
-                raise ValueError("--imgsz is positive and only available for val comparisons")
             cfg["inference"]["imgsz"] = args.imgsz
         checkpoint = root / (args.checkpoint or cfg["checkpoint"])
         calibration_file = calibration_path(root, cfg, args.output_dir)
@@ -119,7 +127,7 @@ def main() -> int:
             raise FileNotFoundError(
                 f"Current detection calibration missing; recalibrate first: {calibration_file}"
             )
-        if args.diagnostics or args.use_deployment_calibration:
+        if requested_output is not None:
             requested_output.mkdir(parents=True, exist_ok=False)
         output = calibration_file.parent
         output.mkdir(parents=True, exist_ok=True)
@@ -137,7 +145,14 @@ def main() -> int:
             confidence = float(cfg["inference"]["confidence"])
             thresholds = {name: confidence for name in names}
             threshold_sources = {name: "config" for name in names}
+            selection_scope = "config"
+            source_file = None
             if args.split == "test" or args.use_deployment_calibration:
+                source_file = calibration_path(root, cfg) if args.use_deployment_calibration else calibration_file
+                selection_scope = (
+                    "existing matching deployment calibration" if args.use_deployment_calibration
+                    else "existing matching calibration"
+                )
                 calibration = load_calibration(
                     root, cfg, model.names,
                     output_dir=None if args.use_deployment_calibration else args.output_dir,
@@ -196,12 +211,14 @@ def main() -> int:
             sweep_mode = YOLO_PROPOSAL_MODE if args.split == "calibration" else YOLO_AP_MODE
             sweep = validate(sweep_mode)
             if args.split == "calibration":
+                selection_scope = "F1 proposal curves; not a global optimum under formal budgets"
                 confidence, thresholds, threshold_sources = select_thresholds(
                     sweep, names, cfg["inference"]["confidence"],
                     bool(manifest.get("joint_supervision")),
                 )
                 if tiny:
                     from car_smart_assist.perception.tiny_obstacle import calibration_threshold
+                    selection_scope = "obstacle ROI FP budget; other classes use F1 proposal curves"
                     thresholds["road_obstacle"] = calibration_threshold(sweep.tiny_obstacle)
                     threshold_sources["road_obstacle"] = "tiny_obstacle_fp_budget_v1"
             locked = validate(YOLO_LOCKED_MODE, confidence, thresholds)
@@ -243,12 +260,7 @@ def main() -> int:
                 "operating_macro_f1_iou50": operating["macro"]["f1"],
                 "per_class_operating_iou50": per_class,
                 "image_count": sum(row["split"] == args.split for row in manifest["images"]),
-                "threshold_selection_scope": (
-                    "obstacle ROI FP budget; other classes use F1 proposal curves" if tiny and args.split == "calibration"
-                    else "existing matching deployment calibration" if args.use_deployment_calibration
-                    else "config" if args.split == "val"
-                    else "F1 proposal curves; not a global optimum under formal budgets"
-                ),
+                "threshold_selection_scope": selection_scope,
                 "evaluation_scope": (
                     "Per-source annotated classes; Lost & Found annotated ROI only"
                     if manifest.get("joint_supervision") else "Exported annotated classes"
@@ -285,8 +297,8 @@ def main() -> int:
                                          threshold_source=report["threshold_source"])
                 atomic_json(diagnostic_file, diagnostic_report)
                 report["diagnostics_file"] = str(diagnostic_file)
-            if args.use_deployment_calibration:
-                report["calibration_source_file"] = str(calibration_path(root, cfg))
+            if source_file is not None:
+                report["calibration_source_file"] = str(source_file)
             if args.split == "calibration":
                 validate_calibration(report, identity, model.names)
             atomic_json(report_file, report)
