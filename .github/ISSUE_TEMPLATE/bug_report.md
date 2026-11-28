@@ -1,38 +1,23 @@
 ---
 name: Bug report
-about: Create a report to help us improve
+about: Report an issue with a model, dataset or inference entry point
 title: ''
 labels: ''
 assignees: ''
-
 ---
 
-**Describe the bug**
-A clear and concise description of what the bug is.
+## Observed behavior
 
-**To Reproduce**
-Steps to reproduce the behavior:
-1. Go to '...'
-2. Click on '....'
-3. Scroll down to '....'
-4. See error
+Which input or operation produced the problem? Include the error message or the relevant output fields.
 
-**Expected behavior**
-A clear and concise description of what you expected to happen.
+## Expected behavior
 
-**Screenshots**
-If applicable, add screenshots to help explain your problem.
+Describe the result you expected and the configuration or documentation that led you to expect it.
 
-**Desktop (please complete the following information):**
- - OS: [e.g. Windows 11]
- - Browser [e.g. chrome, safari]
- - Version [e.g. 22]
+## Reproduction
 
-**Smartphone (please complete the following information):**
- - Device: [e.g. iPhone6]
- - OS: [e.g. iOS8.1]
- - Browser [e.g. stock browser, safari]
- - Version [e.g. 22]
+List the command, relevant settings, and the smallest shareable input or example that reproduces the issue.
 
-**Additional context**
-Add any other context about the problem here.
+## Environment
+
+Include the project revision, operating system, Python version and device. For model-specific issues, identify the model configuration and checkpoint.

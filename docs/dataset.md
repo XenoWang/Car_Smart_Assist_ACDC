@@ -37,7 +37,7 @@ training/label_2/
 training/calib/
 ```
 
-标签格式和后续距离约定见 [标签规范](label_spec.md)。距离训练和标签构造入口目前还没实现。
+KITTI 的几何与候选距离约定见[距离和方向](geometry_labels.md)。距离训练和标签构造入口目前还没实现。
 
 ## Pixel Accurate
 
@@ -72,4 +72,4 @@ invalid 只表示确认损坏的项；suspect 保留。原始图像、标签和 
 ZIP 损坏项以 `archive::member` 标识。
 
 当前天气模型缓存及固定四分清单位于 `data/processed/weather_pyramid/`；`data/processed/weather/` 是历史 CNN 的缓存。检测准备入口为 `scripts/prepare_detection.py`，输出位置由对应数据 YAML 指定。
-标签与输出字段见 [标签规范](label_spec.md)，运行命令见 [README](../README.md)。
+标签与输出字段见 [标签规范](label_spec.md)，运行命令见[训练与评估](training_and_evaluation.md)。

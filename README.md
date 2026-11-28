@@ -13,6 +13,8 @@ Car Smart Assist 从单帧道路图像出发，先判断画面是否足以支撑
 
 ---
 
+[快速开始](#快速开始) · [评测结果](#评测结果) · [训练与评估](docs/training_and_evaluation.md) · [接口文档](#文档)
+
 ## 项目简介
 
 车载单目相机在雨雾、夜间、强遮挡等条件下，画面质量会先于目标识别失效。如果直接运行检测器，系统容易在“什么都看不清”时给出并不可信的结果。本项目围绕这一问题构建了一条可解释、可降级的两阶段链路：
@@ -59,60 +61,14 @@ flowchart LR
 
 ## 评测结果
 
-以下为项目内部开发集结果，用于展示当前实现水平。测试划分在开发过程中被多次查看，不等同于全新未见基准，也不构成实车安全验证。完整的评测协议与结果见 [模型训练与评估报告](model_report.md)。
+| 问题 | 已测结果与范围 |
+|---|---|
+| 天气属性 | A85 在 2,158 张开发测试图上的四属性 macro F1 为 92.55%。雨属性分数在两个来源上差异明显。 |
+| 交通与道路杂物 | 1,394 图开发测试中，默认联合模型的 ACDC mAP@50 为 26.91%，Lost & Found 标注 ROI 的 mAP@50 为 71.48%。 |
+| 能见度 | 重训 AE 的合成最大退化下，强模糊阻断召回为 86.5%，清晰对照 200 张中无 BLIND。真实道路三档可用性仍缺真值。 |
+| 完整管线速度 | 五地点 1,203 图、RTX 5070、FP32、单帧。当前画布在实验锁定阈值下预解码 28.04 FPS，含读取 13.58 FPS，P95 分别为 39.46 和 77.79 ms。 |
 
-### 天气属性识别
-
-默认权重，开发测试集 2158 图。四个属性相互独立、可以共存：
-
-| 指标 | 数值 |
-| --- | ---: |
-| 四属性 macro F1 | **92.55%** |
-| 雨 F1 | 89.62% |
-| 雾 F1 | 87.82% |
-| 雪 F1 | 97.95% |
-| 夜间 F1 | 94.82% |
-
-### 目标检测
-
-留出集 1394 图，`imgsz=960`、NMS IoU 0.5、`max_det=100`。mAP 按 AP sweep 计算；道路杂物 P / R / F1 使用各自校准集选出的操作点：
-
-| 指标（%） | 默认权重 | 独立重训候选 |
-| --- | ---: | ---: |
-| ACDC mAP@50 | 26.91 | **31.55** |
-| ACDC mAP@50–95 | 14.78 | **18.85** |
-| Lost & Found mAP@50（仅标注 ROI） | 71.48 | **76.00** |
-| Lost & Found mAP@50–95（仅标注 ROI） | 41.43 | **46.73** |
-| 道路杂物 Precision / Recall / F1 | 82.36 / 59.57 / 69.13 | **82.97 / 64.98 / 72.88** |
-
-独立重训候选尚未替换默认部署权重；Lost & Found 只评估已标注 ROI，不代表整图误报率或任意未知障碍的识别率。
-
-### 能见度门控
-
-合成退化对照，统计最大退化强度下的阻断召回：
-
-| 退化类型 | 阻断召回 |
-| --- | ---: |
-| 浓雾 | 100% |
-| 极暗 | 98.5% |
-| 大面积遮挡 | 100% |
-| 强模糊 | 86.5% |
-| 清晰图误判 BLIND | 0 / 200 |
-
-天气子集本身没有能见度三档真值，因此这些比例只用于验证门控边界，不代表真实场景的驾驶安全准确率。
-
-合成评估使用固定的退化强度协议，召回率是描述统计，没有 90% 自动通过门槛。遮挡掩膜的二值边界可能增加高频和边缘，因此信息量不保证随遮挡强度单调下降；报告保留实际曲线。
-
-### 推理性能
-
-RTX 5070，`batch_size=1`，5 张图片，包含三个模型与规则链路：
-
-| 输入方式 | GPU | CPU |
-| --- | ---: | ---: |
-| 文件路径 | 14.07–14.31 FPS | 8.62–8.89 FPS |
-| 预解码数组 | 22.94–23.95 FPS | 11.55–11.86 FPS |
-
-样本量较小，且包含模型构建与预处理开销，不代表车载 30/60 FPS 的部署能力。
+模型、分母、候选权重、旧小样本测速与五地点复验的口径见[模型报告](model_report.md)。项目在开发中多次查看测试划分，以上均为离线结果。
 
 ## 快速开始
 
@@ -186,99 +142,7 @@ YOLO 推理还需要与权重匹配的校准文件，默认位于 `artifacts/rep
 
 ## 训练与评估
 
-### 数据清洗
-
-```powershell
-.venv\Scripts\python.exe scripts\clean_data.py --only acdc
-.venv\Scripts\python.exe scripts\clean_data.py --only pixel_accurate_benchmark
-.venv\Scripts\python.exe scripts\clean_data.py --config configs/data/cleaning_lost_and_found.yaml
-```
-
-清洗生成数据可用性清单与报告，不修改或删除原始数据。
-
-### 三个模型
-
-#### 天气属性模型
-
-```powershell
-# 训练前检查数据、权重与显存
-.venv\Scripts\python.exe -X utf8 scripts\train_weather_attention.py --config configs/model/weather_attention_train.yaml --preflight
-
-# 训练
-.venv\Scripts\python.exe -u -X utf8 scripts\train_weather_attention.py --config configs/model/weather_attention_train.yaml
-```
-
-训练使用 `weather_attention_train.yaml`，检查点和报告保存到独立实验目录；推理通过 `weather_default.yaml` 选择天气模型及权重。
-
-#### 能见度自编码器
-
-```powershell
-.venv\Scripts\python.exe scripts\train_visibility.py --config configs/model/visibility.yaml
-```
-
-#### YOLO 检测器
-
-```powershell
-.venv\Scripts\python.exe scripts\prepare_detection.py --config configs/data/acdc_lost_and_found_detection.yaml
-.venv\Scripts\python.exe scripts\train_detection.py --config configs/model/yolo_detection.yaml
-```
-
-联合检测数据迁移目录后，训练或评估命令可添加 `--joint-data-config configs/data/acdc_lost_and_found_detection.yaml`，用当前数据配置显式解析路径。只有内容、划分和监督语义一致时才保留既有身份；原清单和数据配置文件保持只读。
-
-联合检测数据集仅支持完整九类数据：`fraction=1.0`、`classes=None`、`cache=False`、`single_cls=False`。这些参数的非默认设置会在训练开始前报错。
-
-#### 串行训练全部模型
-
-```powershell
-.venv\Scripts\python.exe scripts\train_pipeline.py --fresh
-```
-
-独立重训候选使用 `configs/model/weather_attention_retrain_300.yaml`、`configs/model/visibility_retrain_300.yaml` 与 `configs/model/yolo_retrain_300.yaml`。
-
-### 评估
-
-```powershell
-# 天气：训练预算完成后重复训练命令，会重新导出评估结果
-.venv\Scripts\python.exe -u -X utf8 scripts\train_weather_attention.py --config configs/model/weather_attention_train.yaml
-
-# 能见度：将检查点路径替换为实际训练产物
-.venv\Scripts\python.exe scripts\evaluate_visibility.py --config configs/model/visibility.yaml --checkpoint "<能见度检查点路径>"
-
-# 检测（在 test 划分上评估）
-.venv\Scripts\python.exe scripts\evaluate_detection.py --config configs/model/yolo_detection.yaml --split test
-```
-
-能见度评估的检查点必须与训练数据清单和划分配置匹配；使用 `--checkpoint` 指定要评估的权重。
-
-端到端性能量测：
-
-```powershell
-.venv\Scripts\python.exe -X utf8 scripts\benchmark_pipeline.py --image "图片路径.png" --device auto --warmup 1 --repeats 5 --output artifacts/reports/benchmark
-```
-
-### 训练控制
-
-单独模型与串行管线统一支持以下动作：
-
-| 动作 | 行为 |
-| --- | --- |
-| `--stop` | 当前轮完成训练、验证和保存后停止 |
-| `--continue` | 从配对 `last` 恢复，继续原累计目标 |
-| `--fresh` | 归档旧产物后，从配置的初始化权重重新训练 |
-
-天气单模型的 `--fresh` 会同时归档旧预检证据，自动重新预检，通过后才开始训练；`--continue` 继续原训练预算，不因此额外重跑预检。
-
-**停止当前训练批次时，请使用 `--stop`，不建议直接按 `Ctrl+C`。** 这是单模型训练和串行管线统一推荐的停止方式：另开终端，向正在运行的任务发送停止请求，让当前轮完成训练、验证和检查点保存后退出；串行管线不会再启动后续模型。
-
-例如，停止使用默认运行目录的串行训练管线：
-
-```powershell
-.venv\Scripts\python.exe scripts\train_pipeline.py --stop
-```
-
-若启动时指定了 `--run-dir`，停止命令也须指向同一目录；单模型则沿用原训练配置并添加 `--stop`。命令返回只表示停止请求已写入，请等待训练进程完成保存并退出，再关闭训练终端。Windows 串行管线在等待子进程时可能延迟处理 `Ctrl+C`，因此不将它作为日常停止训练的操作入口。
-
-详见 [统一训练控制](docs/training_stop.md)。
+数据清洗、三模型训练、串行运行、评估和端到端测速的命令集中在[训练与评估](docs/training_and_evaluation.md)。暂停任务时，使用启动时的配置或运行目录发送 `--stop` 并等待检查点保存和进程退出。[训练控制](docs/training_stop.md)
 
 ## 项目结构
 
@@ -329,7 +193,8 @@ YOLO 推理还需要与权重匹配的校准文件，默认位于 `artifacts/rep
 - [数据说明](docs/dataset.md)
 - [标签与接口规范](docs/label_spec.md)
 - [风险与接管策略](docs/handover_policy.md)
-- [训练控制](docs/training_stop.md)
+- [检测基线诊断](docs/yolo_baseline_profile.md)和[输入输出优化](docs/yolo_io_optimization.md)
+- [训练与评估](docs/training_and_evaluation.md)和[训练控制](docs/training_stop.md)
 
 ## 许可证与致谢
 
