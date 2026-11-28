@@ -107,9 +107,29 @@ def summarize(counts_by_site):
                                  ("worse", lambda d: d < 0))}}
 
 
-def collect(output):
+def predict_site_frame(row, manifest, detectors, names, number):
     from car_smart_assist.perception.joint_yolo_backend import native_roi
 
+    image = row["image"]
+    rgb = to_rgb_uint8(DATA / image)
+    if rgb.shape != (1024, 2048, 3):
+        raise ValueError(f"Unexpected Lost & Found frame dimensions: {image}")
+    rgb.setflags(write=False)
+    content = cv2.resize(rgb, (960, 480), interpolation=cv2.INTER_LINEAR)
+    padded = np.pad(content, ((16, 16), (16, 16), (0, 0)), constant_values=114)
+    reference = {"current": expected_input(content), "validator_canvas": expected_input(padded)}
+    targets = native_targets(row["boxes"], rgb.shape[:2], content.shape[:2])
+    roi = native_roi(row, manifest)
+    if roi.shape != rgb.shape[:2] or not roi.any():
+        raise ValueError(f"Invalid native ROI: {image}")
+    arms = {}
+    for a in (ARMS if number % 2 == 0 else reversed(ARMS)):
+        arms[a] = predict_frame(detectors[a], rgb, names, reference[a], targets, [8], roi)
+    return {"image": image, "site": row["sequence"], "source_file_sha256": row["sha256"],
+            "targets": targets, "arms": arms}
+
+
+def collect(output):
     cfg = load_yolo_config(CONFIG)
     cfg["device"] = "cuda:0"
     manifest_path = DATA / "manifest.json"
@@ -126,24 +146,9 @@ def collect(output):
     counts = defaultdict(Counter)
     with (output / "frames.jsonl").open("x", encoding="utf-8") as stream:
         for n, row in enumerate(rows):
-            image = row["image"]
-            rgb = to_rgb_uint8(DATA / image)
-            if rgb.shape != (1024, 2048, 3):
-                raise ValueError(f"Unexpected test frame dimensions: {image}")
-            rgb.setflags(write=False)
-            content = cv2.resize(rgb, (960, 480), interpolation=cv2.INTER_LINEAR)
-            padded = np.pad(content, ((16, 16), (16, 16), (0, 0)), constant_values=114)
-            reference = {"current": expected_input(content), "validator_canvas": expected_input(padded)}
-            targets = native_targets(row["boxes"], rgb.shape[:2], content.shape[:2])
-            roi = native_roi(row, manifest)
-            if roi.shape != rgb.shape[:2]:
-                raise ValueError(f"ROI size differs from the native image: {image}")
-            arms = {}
-            for a in (ARMS if n % 2 == 0 else reversed(ARMS)):
-                arms[a] = predict_frame(detectors[a], rgb, names, reference[a], targets, [8], roi)
-            counts[row["sequence"]].update(frame_counts(targets, arms))
-            stream.write(json.dumps({"image": image, "site": row["sequence"], "source_file_sha256": row["sha256"],
-                                     "targets": targets, "arms": arms}, allow_nan=False) + "\n")
+            frame = predict_site_frame(row, manifest, detectors, names, n)
+            counts[row["sequence"]].update(frame_counts(frame["targets"], frame["arms"]))
+            stream.write(json.dumps(frame, allow_nan=False) + "\n")
     for site, c in counts.items():
         if (c["images"], c["gt"], c["tiny"]) != SITE_SUPPORT[site]:
             raise ValueError(f"Site annotation support differs: {site}")
