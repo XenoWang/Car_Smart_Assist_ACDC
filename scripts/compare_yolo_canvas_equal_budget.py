@@ -93,7 +93,7 @@ def frame_stream(rows, manifest, detectors, names, path):
         for number, row in enumerate(rows):
             if sha(DATA / row["image"]) != row["sha256"] or sha(Path(row["roi_mask"])) != row["roi_sha256"]:
                 raise ValueError(f"Input bytes changed: {row['image']}")
-            frame = predict_site_frame(row, manifest, detectors, names, number)
+            frame = predict_site_frame(row, manifest, detectors, names, number, report_roi_validity=True)
             stream.write(json.dumps(frame, allow_nan=False) + "\n")
             yield frame
 
@@ -123,6 +123,8 @@ def calibrate(output, manifest, cfg, names):
     false_scores = {a: [] for a in ARMS}
     sweep_path = output / "calibration_sweep.jsonl"
     for frame in frame_stream(rows, manifest, detectors, names, sweep_path):
+        if not frame["valid_roi"]:
+            raise ValueError("Preregistered 87 valid calibration ROIs changed")
         for a in ARMS:
             false_scores[a].extend(operating_point(frame["arms"][a], floor[a])[1])
     conditions(detectors, floor)
@@ -196,6 +198,7 @@ def evaluate(output, lock_digest, manifest, cfg, names):
         site = frame["site"]
         pairs[site].update(transitions(old, frame))
         counts[site].update(frame_counts(frame["targets"], frame["arms"]))
+        counts[site].update(valid_roi_images=int(frame["valid_roi"]))
     if any((counts[s]["images"], counts[s]["gt"], counts[s]["tiny"]) != support for s, support in SITE_SUPPORT.items()):
         raise ValueError("Five-site support changed")
     if conditions(detectors, thresholds) != lock["identity"] or sha(lock_path) != lock_digest:

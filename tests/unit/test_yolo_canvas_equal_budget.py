@@ -86,3 +86,20 @@ def test_changed_persisted_lock_stops_evaluation_before_source_data_access(tmp_p
     lock.write_bytes(original.replace(b"0.5", b"0.25"))
     with pytest.raises(ValueError, match="lock changed"):
         study.evaluate(tmp_path, digest, {}, {}, [])
+
+
+def test_empty_roi_frames_stay_paired_and_only_valid_images_fund_the_budget():
+    from compare_yolo_canvas_sites import summarize
+
+    # Ten listed frames, nine have a scoring region. One FP exceeds 0.1 per valid image.
+    counts = Counter(images=10, gt=2, tiny=2, both=1, neither=1, gained=0, lost=0,
+                     current_fp=1, trial_fp=0, valid_roi_images=9)
+    report = summarize({"location": counts})
+    for row in (report["micro"], report["sites"]["location"]):
+        assert (row["images"], row["valid_roi_images"], row["tiny"]) == (10, 9, 2)
+        assert row["current"]["tiny_recall"] == 0.5
+        assert row["current"]["fp_per_image"] == pytest.approx(1 / 9)
+        assert row["current"]["fp_per_listed_image"] == 0.1
+        assert not row["current"]["within_research_budget"]
+        assert row["validator_canvas"]["within_research_budget"]
+    assert report["macro"]["current"]["fp_per_image"] == pytest.approx(1 / 9)

@@ -83,11 +83,16 @@ def measures(counts):
     if not counts["images"] or not counts["tiny"]:
         raise ValueError("Predeclared site has no measurable denominator")
     result = dict(counts)
+    valid_images = counts.get("valid_roi_images", counts["images"])
+    if not 0 < valid_images <= counts["images"]:
+        raise ValueError("No usable ROI denominator for this cohort")
     for arm, hits, fp in (("current", counts["both"] + counts["lost"], counts["current_fp"]),
                           ("validator_canvas", counts["both"] + counts["gained"], counts["trial_fp"])):
         result[arm] = {"tiny_hits": hits, "tiny_recall": hits / counts["tiny"],
-                       "fp": fp, "fp_per_image": fp / counts["images"],
-                       "within_research_budget": 10 * fp <= counts["images"]}
+                       "fp": fp, "fp_per_image": fp / valid_images,
+                       "within_research_budget": 10 * fp <= valid_images}
+        if "valid_roi_images" in counts:
+            result[arm]["fp_per_listed_image"] = fp / counts["images"]
     result["delta_recall_pp"] = 100 * (counts["gained"] - counts["lost"]) / counts["tiny"]
     result["delta_fp"] = counts["trial_fp"] - counts["current_fp"]
     return result
@@ -107,7 +112,7 @@ def summarize(counts_by_site):
                                  ("worse", lambda d: d < 0))}}
 
 
-def predict_site_frame(row, manifest, detectors, names, number):
+def predict_site_frame(row, manifest, detectors, names, number, *, report_roi_validity=False):
     from car_smart_assist.perception.joint_yolo_backend import native_roi
 
     image = row["image"]
@@ -120,13 +125,16 @@ def predict_site_frame(row, manifest, detectors, names, number):
     reference = {"current": expected_input(content), "validator_canvas": expected_input(padded)}
     targets = native_targets(row["boxes"], rgb.shape[:2], content.shape[:2])
     roi = native_roi(row, manifest)
-    if roi.shape != rgb.shape[:2] or not roi.any():
+    if roi.shape != rgb.shape[:2]:
         raise ValueError(f"Invalid native ROI: {image}")
     arms = {}
     for a in (ARMS if number % 2 == 0 else reversed(ARMS)):
         arms[a] = predict_frame(detectors[a], rgb, names, reference[a], targets, [8], roi)
-    return {"image": image, "site": row["sequence"], "source_file_sha256": row["sha256"],
-            "targets": targets, "arms": arms}
+    frame = {"image": image, "site": row["sequence"], "source_file_sha256": row["sha256"],
+             "targets": targets, "arms": arms}
+    if report_roi_validity:
+        frame["valid_roi"] = bool(roi.any())
+    return frame
 
 
 def collect(output):
