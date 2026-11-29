@@ -26,6 +26,10 @@ class WeatherAttentionConfig:
     report_dir: str
     report_file: str
 
+    @property
+    def candidate_only(self) -> bool:
+        return self.evaluation.get("reference_mode", "strict") == "candidate_only"
+
 
 def load_weather_attention_config(path: str | Path) -> WeatherAttentionConfig:
     try:
@@ -67,7 +71,7 @@ def validate_weather_attention_config(cfg: WeatherAttentionConfig):
             "batch_size", "threshold_steps", "selection_weights", "ap_selection_fraction",
             "benchmark_iterations", "benchmark_warmup", "cpu_threads", "old_config",
             "old_checkpoint", "asl_config", "asl_checkpoint", "attention_references",
-            "summary_file", "summary_tag", "metadata",
+            "reference_mode", "expected_split_signature", "summary_file", "summary_tag", "metadata",
         },
     }
     for section, allowed in allowed_keys.items():
@@ -255,6 +259,23 @@ def validate_weather_attention_config(cfg: WeatherAttentionConfig):
     for path in (cfg.checkpoint_root, cfg.report_dir, cfg.report_file, b["weights_file"]):
         if not isinstance(path, str) or not path:
             raise ValueError("输出与权重路径不能为空")
+    reference_mode = e.get("reference_mode", "strict")
+    if not isinstance(reference_mode, str) or reference_mode not in {"strict", "candidate_only"}:
+        raise ValueError("reference_mode 必须为 strict 或 candidate_only")
+    reference_paths = ("old_config", "old_checkpoint", "asl_config", "asl_checkpoint")
+    if cfg.candidate_only:
+        if any(key in e for key in (*reference_paths, "attention_references")):
+            raise ValueError("candidate_only 模式不能包含旧模型对照配置")
+    elif any(not isinstance(e.get(key), str) or not e[key].strip() for key in reference_paths):
+        raise ValueError("strict 模式须提供旧 CNN 和金字塔 ASL 的配置与权重路径")
+    if "expected_split_signature" in e:
+        expected = e["expected_split_signature"]
+        if (
+            not cfg.candidate_only
+            or not isinstance(expected, str)
+            or re.fullmatch(r"[0-9a-f]{64}", expected) is None
+        ):
+            raise ValueError("expected_split_signature 仅支持 candidate_only 模式的完整小写 SHA256")
     references = e.get("attention_references", {})
     if not isinstance(references, dict) or set(references) & {
         "attention_asl",

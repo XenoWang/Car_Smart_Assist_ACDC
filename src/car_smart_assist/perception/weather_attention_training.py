@@ -64,6 +64,8 @@ from car_smart_assist.utils.stop import STOP_EXIT_CODE, StopController
 
 logger = logging.getLogger(__name__)
 
+_MOBILENET_V3_LARGE_V2_SHA256 = "5c1a416349c4cf298f2a6a5e2600ed0ee55e604713578f5e74e6bc8bcaef7997"
+
 
 class BackboneL2SP:
     """只约束可训练骨干接近 ImageNet 起点；参考在恢复权重之前保存。"""
@@ -297,7 +299,8 @@ def model_report(cfg, root, progress, comparison=None):
         f"- 终止原因：{progress.get('termination_reason') or '尚未终止'}。",
         f"- 验证集最佳轮次：{progress.get('best_epoch', '尚未选出')}。",
         "- 新候选：预训练 MobileNetV3 三层特征＋四属性注意力，使用 ASL。",
-        "- 原模型、已训练的金字塔 ASL 仅作对照，不强制蒸馏其错误输出。",
+        ("- 本轮独立评估当前候选。旧 CNN、金字塔 ASL 和 A85 权重缺失，历史成绩可查阅项目模型报告。"
+         if cfg.candidate_only else "- 原模型、已训练的金字塔 ASL 仅作对照，不强制蒸馏其错误输出。"),
         f"- 沿用固定种子 {cfg.data['seed']} 的录制组四分；"
         + ("ACDC 正常参考及原图绑定" if cfg.data.get("include_normal_references", True) else "未加入 ACDC 正常参考图")
         + "，原始数据保留。",
@@ -346,21 +349,23 @@ def model_report(cfg, root, progress, comparison=None):
             "|---|---:|---:|---:|",
         ]
         for name, row in profile["models"].items():
-            lines.append(
-                f"| {name} | {row['parameters']} | {row['forward_ms'].get('cpu', 0):.3f} | {row['forward_ms'].get('cuda', 0):.3f} |"
-            )
+            timings = row["forward_ms"]
+            cpu = f"{timings['cpu']:.3f}" if "cpu" in timings else "未测"
+            gpu = f"{timings['cuda']:.3f}" if "cuda" in timings else "未测"
+            lines.append(f"| {name} | {row['parameters']} | {cpu} | {gpu} |")
         lines += [
             "",
             f"CPU 前向预检线程数：{profile.get('cpu_threads', '未记录（旧预检）')}；当前配置为 {cfg.evaluation['cpu_threads']}。只计模型前向，未计整条车载 pipeline。预训练模型尚未训练时的输出不代表天气能力。",
             "",
-            f"随机批读取与传到 GPU：向量路径 {profile['batch_transfer_ms']['vector']:.2f} ms，选用 stack 路径 {profile['batch_transfer_ms']['selected_stack']:.2f} ms；两种像素一致。",
+            f"随机批读取与传到预检设备：向量路径 {profile['batch_transfer_ms']['vector']:.2f} ms，选用 stack 路径 {profile['batch_transfer_ms']['selected_stack']:.2f} ms；两种像素一致。",
             "",
         ]
     if comparison:
         lines += [
             "## 最佳权重的分数",
             "",
-            "以下为校准阈值下的项目开发测试结果；旧模型曾见过部分图片，这不是三者完全未见的官方测试。",
+            ("使用本轮校准集锁定的四个阈值，以下为最佳权重在项目开发测试集上的成绩。"
+             if cfg.candidate_only else "以下为校准阈值下的项目开发测试结果；旧模型曾见过部分图片，这不是三者完全未见的官方测试。"),
             "",
             "| 模型 | 平均 AP | 平均 F1 | 雨 P | 雨 R | 雨 F1 | 雾 P | 雾 R | 雾 F1 |",
             "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
@@ -406,16 +411,31 @@ def model_report(cfg, root, progress, comparison=None):
             lines.append(
                 f"| {name} | {rain['fn']}/{rain['known_positive']} | {rain['fp']}/{rain['known_negative']} | {fog['fn']}/{fog['known_positive']} | {fog['fp']}/{fog['known_negative']} |"
             )
-        lines += [
-            "",
-            "两份对照报告保留各自原阈值，也另外给出同一校准策略的结果；详细结果含来源、录制组、昼夜雨条件、Brier 和 NLL。",
-            "",
-        ]
+        if cfg.candidate_only:
+            selected = comparison.get("selected_kind", "attention_asl")
+            lines += [
+                "", "### 分来源雨识别", "",
+                "| 来源 | 已标注雨图 | 已标注无雨图 | 精确率 | 召回率 | F1 |",
+                "|---|---:|---:|---:|---:|---:|",
+            ]
+            for source, metrics in comparison["models"][selected]["test"]["by_source"].items():
+                rain = metrics["per_attribute"]["rain"]
+                lines.append(
+                    f"| {source} | {rain['known_positive']} | {rain['known_negative']} | "
+                    f"{rain['precision']:.2%} | {rain['recall']:.2%} | {rain['f1']:.2%} |"
+                )
+            lines.append("")
+        else:
+            lines += [
+                "",
+                "两份对照报告保留各自原阈值，也另外给出同一校准策略的结果；详细结果含来源、录制组、昼夜雨条件、Brier 和 NLL。",
+                "",
+            ]
     else:
         lines += [
             "## 待完成的成绩",
             "",
-            "新候选尚未完成本轮训练和独立校准，暂不填写新模型测试分数。训练正常结束（预算完成或早停）后，程序会写入最佳权重与对照的分数。",
+            "训练与校准完成后，程序会写入本轮开发测试成绩。",
             "",
         ]
     if progress.get("error"):
@@ -426,7 +446,7 @@ def model_report(cfg, root, progress, comparison=None):
         "- 配置来源：调用方传入的 WeatherAttentionConfig；本次有效配置快照见下方。",
         f"- 实际进度：`{cfg.report_dir}/progress.json`。",
         f"- 每轮验证：`{cfg.report_dir}/history.json`。",
-        f"- 完整对照：`{cfg.report_dir}/comparison.json`（训练完成后生成）。",
+        f"- 本轮评估：`{cfg.report_dir}/comparison.json`（训练完成后生成）。",
         f"- 逐图分数：`{cfg.report_dir}/test_predictions.csv`（训练完成后生成）。",
         f"- best／last：`{cfg.checkpoint_root}`。",
         "",
@@ -519,6 +539,27 @@ def require_independent_weather_reports(cfg, root, *, targets=None):
             )
 
 
+def _candidate_preflight_inputs(cfg, root, split_info, device):
+    expected = cfg.evaluation.get("expected_split_signature")
+    if expected is not None and split_info["signature"] != expected:
+        raise ValueError("恢复数据划分与配置指定的签名不符")
+    weights = root / cfg.backbone["weights_file"]
+    with weights.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if digest != _MOBILENET_V3_LARGE_V2_SHA256:
+        raise ValueError("MobileNetV3-Large ImageNet V2 初始化权重的完整 SHA-256 不符")
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    return {
+        "device": str(device),
+        "pretrained_sha256": digest,
+        "seed": cfg.data["seed"],
+        "train": cfg.train,
+        "loss": cfg.loss,
+        "evaluation": cfg.evaluation,
+    }
+
+
 def require_attention_preflight(cfg, root, split_info):
     """训练门禁共用于普通启动与 fresh 自动重新生成的预检证据。"""
     profile_path = root / cfg.report_dir / "preflight.json"
@@ -530,6 +571,18 @@ def require_attention_preflight(cfg, root, split_info):
         raise ValueError(f"天气预检记录无法读取（{profile_path}）：{exc}") from exc
     if not isinstance(profile, dict):
         raise ValueError(f"天气预检记录须为映射：{profile_path}")
+    mode = cfg.evaluation.get("reference_mode", "strict")
+    if profile.get("reference_mode", "strict") != mode:
+        raise ValueError("天气预检的对照模式已改变，请重新运行 --preflight")
+    if cfg.candidate_only:
+        inputs = _candidate_preflight_inputs(cfg, root, split_info, select_device(cfg.device))
+        if profile.get("finite_forward_backward") is not True or profile.get("backbone_bn_frozen") is not True:
+            raise ValueError("独立预检未确认真实前后向或骨干 BN 冻结状态")
+        error = profile.get("fusion_max_absolute_logit_error")
+        if type(error) not in (int, float) or not 0 <= error <= 1e-5:
+            raise ValueError("独立预检缺少符合限值的融合误差")
+        if profile.get("candidate_inputs") != inputs:
+            raise ValueError("天气预检的设备、骨干或配方已改变，请重新运行 --preflight")
     if (
         profile.get("model_config") != attention_model_config(cfg)
         or profile.get("backbone_training") != {
@@ -564,6 +617,7 @@ def preflight_attention(cfg, root, datasets, split_info):
 def _preflight_attention(cfg, root, datasets, split_info):
     device = select_device(cfg.device)
     weights = ensure_pretrained_weights(cfg, root)
+    candidate_inputs = _candidate_preflight_inputs(cfg, root, split_info, device) if cfg.candidate_only else None
     model = WeatherAttention(cfg, weights).to(device)
     if cfg.train["channels_last"]:
         model.to(memory_format=torch.channels_last)
@@ -623,30 +677,31 @@ def _preflight_attention(cfg, root, datasets, split_info):
         # TF32 的卷积舍入在合并前后不同；只在等价性检查中临时使用完整 FP32。
         with torch.backends.cudnn.flags(allow_tf32=False):
             fusion_error = float((model(image) - optimized(image)).abs().max())
-    if fusion_error > 1e-5:
+    if not math.isfinite(fusion_error) or fusion_error > 1e-5:
         raise ValueError("卷积／BN 合并输出误差超出检查限值")
     models["attention_asl"] = {
         "parameters": sum(p.numel() for p in optimized.parameters()),
         "forward_ms": benchmark_model(optimized, image, cfg),
     }
-    old_cfg = replace(load_weather_config(root / cfg.evaluation["old_config"]), device=cfg.device)
-    original = WeatherPredictor.from_checkpoint(root / cfg.evaluation["old_checkpoint"], old_cfg)
-    old_ds = WeatherDataset(ds.samples[:1], old_cfg, root / cfg.report_dir / "preflight_old.npy")
-    pixels, cues, _ = old_ds[0]
-    models["original"] = {
-        "parameters": sum(p.numel() for p in original.model.parameters()),
-        "forward_ms": benchmark_model(
-            original.model, pixels.unsqueeze(0), cfg, cues=cues.unsqueeze(0)
-        ),
-    }
-    asl_cfg = load_weather_pyramid_config(root / cfg.evaluation["asl_config"])
-    asl = WeatherPyramidPredictor.from_checkpoint(
-        root / cfg.evaluation["asl_checkpoint"], asl_cfg, cfg.device
-    )
-    models["pyramid_asl"] = {
-        "parameters": sum(p.numel() for p in asl.model.parameters()),
-        "forward_ms": benchmark_model(asl.model, image, cfg),
-    }
+    if not cfg.candidate_only:
+        old_cfg = replace(load_weather_config(root / cfg.evaluation["old_config"]), device=cfg.device)
+        original = WeatherPredictor.from_checkpoint(root / cfg.evaluation["old_checkpoint"], old_cfg)
+        old_ds = WeatherDataset(ds.samples[:1], old_cfg, root / cfg.report_dir / "preflight_old.npy")
+        pixels, cues, _ = old_ds[0]
+        models["original"] = {
+            "parameters": sum(p.numel() for p in original.model.parameters()),
+            "forward_ms": benchmark_model(
+                original.model, pixels.unsqueeze(0), cfg, cues=cues.unsqueeze(0)
+            ),
+        }
+        asl_cfg = load_weather_pyramid_config(root / cfg.evaluation["asl_config"])
+        asl = WeatherPyramidPredictor.from_checkpoint(
+            root / cfg.evaluation["asl_checkpoint"], asl_cfg, cfg.device
+        )
+        models["pyramid_asl"] = {
+            "parameters": sum(p.numel() for p in asl.model.parameters()),
+            "forward_ms": benchmark_model(asl.model, image, cfg),
+        }
     probe_epoch = cfg.backbone["freeze_epochs"] + 1
     model.set_training_epoch(probe_epoch)
     model.train()
@@ -724,6 +779,10 @@ def _preflight_attention(cfg, root, datasets, split_info):
         "training_started": False,
         "note": "只作效率与梯度检查，没有更新模型参数或开始正式训练。",
     }
+    if cfg.candidate_only:
+        if not result["backbone_bn_frozen"]:
+            raise ValueError("独立预检发现骨干 BN 未冻结")
+        result.update(reference_mode="candidate_only", candidate_inputs=candidate_inputs)
     write_json(root / cfg.report_dir / "preflight.json", result, cfg=cfg, root=root)
     progress = {
         "status": "实现与训练前运行检查完成；等待启动",
@@ -783,6 +842,11 @@ def _train_attention(cfg, root, datasets, split_info, *, fresh, stop_controller,
         raise ValueError("已有 best 但缺少配对 last；保留原件，使用 --fresh 或独立输出目录")
     device = select_device(cfg.device)
     weights = ensure_pretrained_weights(cfg, root)
+    if cfg.candidate_only:
+        inputs = _candidate_preflight_inputs(cfg, root, split_info, device)
+        pretrained_sha256 = inputs["pretrained_sha256"]
+    else:
+        pretrained_sha256 = hashlib.sha256(weights.read_bytes()).hexdigest()
     if "continuation" in cfg.train and any(
         (root / cfg.train["continuation"][key]).resolve().parent == destination.resolve()
         for key in ("checkpoint", "single_best")
@@ -836,16 +900,19 @@ def _train_attention(cfg, root, datasets, split_info, *, fresh, stop_controller,
             preflight_attention(cfg, root, datasets, split_info)
         require_attention_preflight(cfg, root, split_info)
         stop_controller.require_running()
-    baseline_hashes = {
-        name: hashlib.sha256((root / cfg.evaluation[key]).read_bytes()).hexdigest()
-        for name, key in (("original", "old_checkpoint"), ("pyramid_asl", "asl_checkpoint"))
-    }
-    baseline_hashes.update(
-        {
-            name: hashlib.sha256((root / ref["checkpoint"]).read_bytes()).hexdigest()
-            for name, ref in cfg.evaluation.get("attention_references", {}).items()
+    baseline_hashes = {}
+    if not cfg.candidate_only:
+        references = {
+            "original": cfg.evaluation["old_checkpoint"],
+            "pyramid_asl": cfg.evaluation["asl_checkpoint"],
         }
-    )
+        references.update({
+            name: ref["checkpoint"] for name, ref in cfg.evaluation.get("attention_references", {}).items()
+        })
+        baseline_hashes = {
+            name: hashlib.sha256((root / path).read_bytes()).hexdigest()
+            for name, path in references.items()
+        }
     recipe = {
         "model": attention_model_config(cfg),
         "train": cfg.train,
@@ -855,7 +922,7 @@ def _train_attention(cfg, root, datasets, split_info, *, fresh, stop_controller,
         "split_signature": split_info["signature"],
         "dataset_signatures": {n: d.signature for n, d in datasets.items()},
         "seed": cfg.data["seed"],
-        "pretrained_sha256": hashlib.sha256(weights.read_bytes()).hexdigest(),
+        "pretrained_sha256": pretrained_sha256,
         "baseline_hashes": baseline_hashes,
     }
     cuda_devices = (
@@ -1215,6 +1282,10 @@ def _train_attention(cfg, root, datasets, split_info, *, fresh, stop_controller,
         "selection": payload["selection"],
         "calibration": payload["calibration"],
         "training_seconds": last["training_seconds"],
+        **({
+            "pretrained_sha256": pretrained_sha256,
+            "sha256": last.get("export_best_sha256", last["best_sha256"]),
+        } if cfg.candidate_only else {}),
         "baseline_hashes": baseline_hashes,
         "split_signature": split_info["signature"],
         "initial_model_sha256": initial_model_sha256,
@@ -1222,26 +1293,9 @@ def _train_attention(cfg, root, datasets, split_info, *, fresh, stop_controller,
     }
 
 
-def compare_attention(cfg, root, datasets, split_info, model, trained, *, stop_controller=None):
-    root = Path(root).resolve()
-    stop_controller = stop_controller or StopController(default_directory=root / cfg.checkpoint_root)
-    stop_controller.require_running()
-    require_independent_weather_reports(cfg, root)
-    device = select_device(cfg.device)
-    selected = trained.get("selected_kind", "attention_asl")
-    results = {selected: trained}
-    values = {selected: attention_probabilities(model, datasets["test"], cfg, device)}
-    stop_controller.require_running()
-    for name, candidate in trained.get("candidates", {}).items():
-        if name == selected:
-            continue
-        stop_controller.require_running()
-        predictor = WeatherAttentionPredictor.from_checkpoint(
-            candidate["checkpoint"], cfg, cfg.device
-        )
-        results[name] = dict(candidate)
-        values[name] = attention_probabilities(predictor.model, datasets["test"], cfg, device)
-        del predictor
+def _evaluate_weather_references(cfg, root, datasets, device, stop_controller):
+    """Evaluate the configured historical models with their own and shared calibration."""
+    results, values = {}, {}
     for name, reference in cfg.evaluation.get("attention_references", {}).items():
         stop_controller.require_running()
         reference_cfg = load_weather_attention_config(root / reference["config"])
@@ -1297,6 +1351,35 @@ def compare_attention(cfg, root, datasets, split_info, model, trained, *, stop_c
         "thresholds": old_cfg.decision_thresholds,
         "shared_calibration_thresholds": shared,
     }
+    return results, values
+
+
+def compare_attention(cfg, root, datasets, split_info, model, trained, *, stop_controller=None):
+    root = Path(root).resolve()
+    stop_controller = stop_controller or StopController(default_directory=root / cfg.checkpoint_root)
+    stop_controller.require_running()
+    require_independent_weather_reports(cfg, root)
+    device = select_device(cfg.device)
+    selected = trained.get("selected_kind", "attention_asl")
+    results = {selected: trained}
+    values = {selected: attention_probabilities(model, datasets["test"], cfg, device)}
+    stop_controller.require_running()
+    for name, candidate in trained.get("candidates", {}).items():
+        if name == selected:
+            continue
+        stop_controller.require_running()
+        predictor = WeatherAttentionPredictor.from_checkpoint(
+            candidate["checkpoint"], cfg, cfg.device
+        )
+        results[name] = dict(candidate)
+        values[name] = attention_probabilities(predictor.model, datasets["test"], cfg, device)
+        del predictor
+    if not cfg.candidate_only:
+        reference_results, reference_values = _evaluate_weather_references(
+            cfg, root, datasets, device, stop_controller
+        )
+        results.update(reference_results)
+        values.update(reference_values)
     for name, probability in values.items():
         results[name]["test"] = detailed_metrics(
             datasets["test"], probability, cfg, results[name]["thresholds"]
@@ -1336,6 +1419,14 @@ def compare_attention(cfg, root, datasets, split_info, model, trained, *, stop_c
             else {}
         ),
     }
+    if cfg.candidate_only:
+        output.update(
+            reference_mode="candidate_only",
+            excluded_references={
+                name: "historical_checkpoint_unavailable"
+                for name in ("original", "pyramid_asl", "baseline_a85")
+            },
+        )
     write_json(root / cfg.report_dir / "comparison.json", output, cfg=cfg, root=root)
     path = root / cfg.report_dir / "test_predictions.csv"
     with path.open("w", encoding="utf-8-sig", newline="") as stream:
