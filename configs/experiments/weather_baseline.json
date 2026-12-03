@@ -1,0 +1,67 @@
+{
+  "purpose": "weather_improvement_comparison",
+  "adopted_on": "2026-12-03",
+  "run": "weather_attention_recovery_600_noearly",
+  "completed_epochs": 600,
+  "selected_epoch": 237,
+  "reference": {
+    "config": "artifacts/checkpoints/weather_candidates/weather600_best237_7f11335ad10d/recipe.yaml",
+    "checkpoint": "artifacts/checkpoints/weather_candidates/weather600_best237_7f11335ad10d/best.pt"
+  },
+  "config_sha256": "85c1908dbd25547c996d27152ca49f2b3f9f175bf4c72c330dcc077b92e7daf6",
+  "checkpoint_sha256": "7f11335ad10daaeaf47007f56993fed225d2d0ed138d2d06014b661f84aa407f",
+  "training_config": "configs/model/weather_attention_recovery_600_noearly.yaml",
+  "dataset": {
+    "split_signature": "c54d1d21012e8bd4487591f1435964d1f445343df441b62631241d3ce83b9613",
+    "split_manifest": "artifacts/checkpoints/weather_candidates/weather600_best237_7f11335ad10d/data/split_manifest.json",
+    "seed": 42,
+    "samples": {
+      "train": 5696,
+      "validation": 796,
+      "calibration": 962,
+      "test": 2158
+    }
+  },
+  "decision_thresholds": {
+    "fog": 0.06,
+    "rain": 0.03,
+    "snow": 0.8,
+    "night": 0.99
+  },
+  "validation_selection_score": 0.9475750521096068,
+  "development_test": {
+    "macro_f1": 0.9162636308833282,
+    "macro_ap": 0.9745401888643852,
+    "attribute_f1": {
+      "fog": 0.9306772908366534,
+      "rain": 0.8535433070866142,
+      "snow": 0.9601990049751243,
+      "night": 0.9206349206349206
+    },
+    "rain_by_source": {
+      "acdc": {
+        "tp": 234,
+        "fp": 8,
+        "fn": 4,
+        "precision": 0.9669421487603306,
+        "recall": 0.9831932773109243,
+        "f1": 0.975
+      },
+      "pixel_accurate": {
+        "tp": 37,
+        "fp": 78,
+        "fn": 3,
+        "precision": 0.3217391304347826,
+        "recall": 0.925,
+        "f1": 0.4774193548387097
+      }
+    }
+  },
+  "evidence": {
+    "archive_manifest": "artifacts/checkpoints/weather_candidates/weather600_best237_7f11335ad10d/MANIFEST.json",
+    "archive_manifest_sha256": "6af27c71ca09116618320d49c86789b30dd71930bb81d08a2e56f8cb7e2d67f9",
+    "comparison": "artifacts/checkpoints/weather_candidates/weather600_best237_7f11335ad10d/reports/comparison.json",
+    "comparison_sha256": "7867f8292c815408472b2d82cfb7d88eed205652dfe0dc441bddea2e69f7dbf8",
+    "admission_decision": "artifacts/checkpoints/weather_candidates/weather600_best237_7f11335ad10d/evidence/DECISION.json"
+  }
+}
