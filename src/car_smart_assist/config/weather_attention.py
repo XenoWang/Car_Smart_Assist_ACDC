@@ -65,7 +65,7 @@ def validate_weather_attention_config(cfg: WeatherAttentionConfig):
             "warmup_epochs", "minimum_lr_ratio", "gradient_clip", "amp", "channels_last",
             "brightness_range", "contrast_range", "horizontal_flip_probability",
             "source_sampling_weights", "schedule_epochs", "l2_sp", "early_stopping", "swad",
-            "continuation", "metadata",
+            "continuation", "comparison_epoch", "metadata",
         },
         "evaluation": {
             "batch_size", "threshold_steps", "selection_weights", "ap_selection_fraction",
@@ -154,6 +154,14 @@ def validate_weather_attention_config(cfg: WeatherAttentionConfig):
         delta = stopping["min_delta"]
         if type(delta) not in (int, float) or not isfinite(delta) or delta < 0:
             raise ValueError("early_stopping.min_delta 必须是有限非负数")
+    if "comparison_epoch" in t:
+        comparison_epoch = t["comparison_epoch"]
+        if type(comparison_epoch) is not int or not 0 < comparison_epoch < t["epochs"]:
+            raise ValueError("comparison_epoch 须为累计训练目标内的正整数")
+        if not cfg.candidate_only or t.get("early_stopping", {}).get("enabled"):
+            raise ValueError("预算对照需要独立评估并关闭早停")
+        if "continuation" in t or (isinstance(t.get("swad"), dict) and t["swad"].get("enabled")):
+            raise ValueError("预算对照使用从官方骨干起步的单点最佳权重")
     continuation = t.get("continuation")
     if "continuation" in t:
         required = {

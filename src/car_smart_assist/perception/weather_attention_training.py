@@ -360,6 +360,17 @@ def model_report(cfg, root, progress, comparison=None):
             f"随机批读取与传到预检设备：向量路径 {profile['batch_transfer_ms']['vector']:.2f} ms，选用 stack 路径 {profile['batch_transfer_ms']['selected_stack']:.2f} ms；两种像素一致。",
             "",
         ]
+    if comparison and "budget_comparison" in comparison:
+        budget = comparison["budget_comparison"]
+        lines += [
+            "## 同一训练轨迹的预算对照", "",
+            "| 训练预算 | 验证最佳轮次 | 来源均衡验证评分 |",
+            "|---:|---:|---:|",
+            f"| {budget['comparison_epoch']} | {budget['best_epoch_through_boundary']} | {budget['validation_score_through_boundary']:.4%} |",
+            f"| {budget['final_budget']} | {budget['final_best_epoch']} | {budget['final_validation_score']:.4%} |",
+            "", ("两次选出相同参数，复用最终权重的校准和开发测试结果。"
+                 if budget["same_model_state"] else "两份权重分别在相同校准集上确定阈值，逐模型开发测试成绩如下。"), "",
+        ]
     if comparison:
         lines += [
             "## 最佳权重的分数",
@@ -412,19 +423,24 @@ def model_report(cfg, root, progress, comparison=None):
                 f"| {name} | {rain['fn']}/{rain['known_positive']} | {rain['fp']}/{rain['known_negative']} | {fog['fn']}/{fog['known_positive']} | {fog['fp']}/{fog['known_negative']} |"
             )
         if cfg.candidate_only:
-            selected = comparison.get("selected_kind", "attention_asl")
-            lines += [
-                "", "### 分来源雨识别", "",
-                "| 来源 | 已标注雨图 | 已标注无雨图 | 精确率 | 召回率 | F1 |",
-                "|---|---:|---:|---:|---:|---:|",
-            ]
-            for source, metrics in comparison["models"][selected]["test"]["by_source"].items():
-                rain = metrics["per_attribute"]["rain"]
-                lines.append(
-                    f"| {source} | {rain['known_positive']} | {rain['known_negative']} | "
-                    f"{rain['precision']:.2%} | {rain['recall']:.2%} | {rain['f1']:.2%} |"
-                )
-            lines.append("")
+            for name, model_result in comparison["models"].items():
+                title = "### 分来源雨识别"
+                if len(comparison["models"]) > 1:
+                    title += f"（{name}）"
+                lines += [
+                    "", title, "",
+                    "| 来源 | 已标注雨图 | 已标注无雨图 | 精确率 | 召回率 | F1 |",
+                    "|---|---:|---:|---:|---:|---:|",
+                ]
+                for source, metrics in model_result["test"]["by_source"].items():
+                    rain = metrics["per_attribute"]["rain"]
+                    scores = [rain[k] for k in ("precision", "recall", "f1")]
+                    formatted = [f"{v:.2%}" if v is not None else "无支持" for v in scores]
+                    lines.append(
+                        f"| {source} | {rain['known_positive']} | {rain['known_negative']} | "
+                        + " | ".join(formatted) + " |"
+                    )
+                lines.append("")
         else:
             lines += [
                 "",
@@ -490,7 +506,11 @@ def require_independent_weather_reports(cfg, root, *, targets=None):
                 paths.extend((summary, summary.with_suffix(".tmp.md")))
         checkpoint_root = getattr(cfg, "checkpoint_root", None)
         if checkpoint_root:
-            for name in ("best.pt", "last.pt", "single_best.pt", "swad.pt", "best.rollback.pt"):
+            names = ["best.pt", "last.pt", "single_best.pt", "swad.pt", "best.rollback.pt"]
+            boundary = getattr(cfg, "train", {}).get("comparison_epoch")
+            if boundary is not None:
+                names.extend((f"best_through_{boundary}.pt", f"best_through_{boundary}_calibrated.pt"))
+            for name in names:
                 checkpoint = root / checkpoint_root / name
                 protected_files.extend((checkpoint, checkpoint.with_suffix(".tmp")))
         weights = getattr(cfg, "backbone", {}).get("weights_file")
@@ -809,6 +829,69 @@ def load_attention_reference_metadata(path):
     return {"epoch": payload["epoch"], "selection": payload["selection"]}
 
 
+def _freeze_budget_best(best_path, snapshot_path, history):
+    """Seal the validation winner and history before committing this epoch's last.pt."""
+    best = load_attention_checkpoint(best_path)
+    boundary = history[-1]["epoch"]
+    if best["epoch"] != history[-1]["best_epoch"] or len(history) != boundary:
+        raise ValueError("预算中点的最佳权重与验证历史不匹配")
+    best.update(comparison_epoch=boundary, budget_history=history)
+    _save_checkpoint(best, snapshot_path)
+    return hashlib.sha256(snapshot_path.read_bytes()).hexdigest()
+
+
+def _calibration_fields(dataset, values, cfg):
+    thresholds, _ = balanced_thresholds(dataset, values, cfg)
+    return {
+        "calibration_signature": dataset.signature,
+        "decision_thresholds": thresholds,
+        "calibration": detailed_metrics(dataset, values, cfg, thresholds),
+    }
+
+
+def _compare_budget_candidate(cfg, datasets, device, final, snapshot_path, expected_sha):
+    """Evaluate the earlier budget with its own thresholds. The test set is scored by compare_attention."""
+    if not expected_sha or hashlib.sha256(snapshot_path.read_bytes()).hexdigest() != expected_sha:
+        raise ValueError("预算中点权重摘要已改变")
+    prefix = load_attention_checkpoint(snapshot_path)
+    boundary = cfg.train["comparison_epoch"]
+    history = prefix.pop("budget_history")
+    if (prefix.pop("comparison_epoch") != boundary or len(history) != boundary
+            or history[-1]["best_epoch"] != prefix["epoch"]
+            or prefix["initial_model_sha256"] != final["initial_model_sha256"]
+            or prefix["split_signature"] != final["split_signature"]):
+        raise ValueError("预算中点记录与最终配方或验证历史不一致")
+    first, last = prefix["model_state"], final["model_state"]
+    same_state = first.keys() == last.keys() and all(torch.equal(first[k], last[k]) for k in first)
+    record = {
+        "comparison_epoch": boundary, "best_epoch_through_boundary": prefix["epoch"],
+        "validation_score_through_boundary": prefix["selection"]["score"],
+        "final_budget": cfg.train["epochs"], "final_best_epoch": final["epoch"],
+        "final_validation_score": final["selection"]["score"], "same_model_state": same_state,
+        "snapshot": str(snapshot_path), "snapshot_sha256": expected_sha,
+    }
+    if same_state:
+        record["evaluated_as"] = "attention_asl"
+        return {"budget_comparison": record}
+    model = WeatherAttention(cfg)
+    model.load_state_dict(first)
+    inference = optimize_attention_inference(model.to(device))
+    calibration = datasets["calibration"]
+    values = attention_probabilities(inference, calibration, cfg, device)
+    prefix.update(_calibration_fields(calibration, values, cfg))
+    target = snapshot_path.with_name(snapshot_path.stem + "_calibrated.pt")
+    _save_checkpoint(prefix, target)
+    name = f"best_through_{boundary}"
+    record["evaluated_as"] = name
+    candidate = {
+        "checkpoint": str(target), "sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
+        "best_epoch": prefix["epoch"], "selection": prefix["selection"],
+        "validation": prefix["validation"], "calibration": prefix["calibration"],
+        "thresholds": prefix["decision_thresholds"], "split_signature": prefix["split_signature"],
+    }
+    return {"budget_comparison": record, "candidates": {name: candidate}}
+
+
 def train_attention(cfg, root, datasets, split_info, *, fresh=False, stop_controller=None, continue_only=False):
     destination = Path(root).resolve() / cfg.checkpoint_root
     controller = stop_controller or StopController(default_directory=destination)
@@ -836,8 +919,13 @@ def _train_attention(cfg, root, datasets, split_info, *, fresh, stop_controller,
     use_early_stopping = stopping.get("enabled", False)
     best_path = destination / ("single_best.pt" if use_swad else "best.pt")
     last_path = destination / "last.pt"
+    boundary = cfg.train.get("comparison_epoch")
+    snapshot_path = destination / f"best_through_{boundary}.pt" if boundary is not None else None
+    budget_paths = () if snapshot_path is None else (
+        snapshot_path, snapshot_path.with_name(snapshot_path.stem + "_calibrated.pt")
+    )
     if not fresh and not last_path.exists() and any(
-        path.exists() for path in (best_path, destination / "best.pt")
+        path.exists() for path in (best_path, destination / "best.pt", *budget_paths)
     ):
         raise ValueError("已有 best 但缺少配对 last；保留原件，使用 --fresh 或独立输出目录")
     device = select_device(cfg.device)
@@ -863,6 +951,7 @@ def _train_attention(cfg, root, datasets, split_info, *, fresh, stop_controller,
                     destination / "best.rollback.pt",
                     destination / "best.pt",
                     *([destination / "swad.pt"] if use_swad else []),
+                    *budget_paths,
                 )
             )
             if p.exists()
@@ -959,6 +1048,7 @@ def _train_attention(cfg, root, datasets, split_info, *, fresh, stop_controller,
         generator = torch.Generator().manual_seed(cfg.data["seed"])
         epoch, best_epoch, best_score, history, elapsed_before = 0, 0, -1.0, [], 0.0
         stopping_state = {"best_score": None, "wait": 0, "stopped": False}
+        snapshot_sha = None
         own_resume = last_path.exists() and not fresh
         if own_resume or "continuation" in cfg.train:
             if own_resume:
@@ -998,6 +1088,11 @@ def _train_attention(cfg, root, datasets, split_info, *, fresh, stop_controller,
                 payload["best_score"],
                 payload["history"],
             )
+            if boundary is not None and epoch >= boundary:
+                snapshot_sha = payload.get("budget_snapshot_sha256")
+                if (not snapshot_sha or not snapshot_path.is_file()
+                        or hashlib.sha256(snapshot_path.read_bytes()).hexdigest() != snapshot_sha):
+                    raise ValueError("续训缺少与 last 配对的预算中点快照")
             if continue_only and payload.get("planned_epochs") != cfg.train["epochs"]:
                 raise ValueError("--continue 不允许改变 last 的原累计训练目标或学习率计划")
             elapsed_before = payload["training_seconds"]
@@ -1128,11 +1223,14 @@ def _train_attention(cfg, root, datasets, split_info, *, fresh, stop_controller,
                 **swad_row,
             }
             history.append(row)
+            if current == boundary:
+                snapshot_sha = _freeze_budget_best(best_path, snapshot_path, history)
             elapsed = elapsed_before + time.perf_counter() - start
             _save_checkpoint(
                 {
                     "format_version": 1,
                     "recipe": recipe,
+                    **({"budget_snapshot_sha256": snapshot_sha} if snapshot_sha is not None else {}),
                     "model_state": {n: p.detach().cpu() for n, p in model.state_dict().items()},
                     "optimizer_state": optimizer.state_dict(),
                     "scaler_state": scaler.state_dict(),
@@ -1243,16 +1341,8 @@ def _train_attention(cfg, root, datasets, split_info, *, fresh, stop_controller,
             paused = pause_if_requested()
             if paused is not None:
                 return paused
-            thresholds, _ = balanced_thresholds(datasets["calibration"], cal_values, cfg)
-            payload.update(
-                {
-                    "calibration_signature": datasets["calibration"].signature,
-                    "decision_thresholds": thresholds,
-                    "calibration": detailed_metrics(
-                        datasets["calibration"], cal_values, cfg, thresholds
-                    ),
-                }
-            )
+            payload.update(_calibration_fields(datasets["calibration"], cal_values, cfg))
+            thresholds = payload["decision_thresholds"]
             save_attention_best(payload, best_path)
         last = torch.load(last_path, map_location="cpu", weights_only=True)
         last["best_sha256"] = hashlib.sha256(best_path.read_bytes()).hexdigest()
@@ -1268,6 +1358,11 @@ def _train_attention(cfg, root, datasets, split_info, *, fresh, stop_controller,
         paused = pause_if_requested()
         if paused is not None:
             return paused
+        if boundary is not None:
+            export.update(_compare_budget_candidate(cfg, datasets, device, payload, snapshot_path, snapshot_sha))
+            paused = pause_if_requested()
+            if paused is not None:
+                return paused
     return inference, {
         "checkpoint": str(destination / "best.pt"),
         "best_epoch": last["best_epoch"],
@@ -1419,6 +1514,8 @@ def compare_attention(cfg, root, datasets, split_info, model, trained, *, stop_c
             else {}
         ),
     }
+    if "budget_comparison" in trained:
+        output["budget_comparison"] = trained["budget_comparison"]
     if cfg.candidate_only:
         output.update(
             reference_mode="candidate_only",
