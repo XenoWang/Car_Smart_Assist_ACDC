@@ -1,0 +1,7 @@
+{
+  "baseline_registry": "configs/experiments/weather_baseline.json",
+  "source_epoch": 237,
+  "checkpoint_sha256": "7f11335ad10daaeaf47007f56993fed225d2d0ed138d2d06014b661f84aa407f",
+  "epochs": 20,
+  "brightness_range": [0.9, 1.1]
+}
