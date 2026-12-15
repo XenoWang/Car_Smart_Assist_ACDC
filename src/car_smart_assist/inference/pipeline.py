@@ -15,6 +15,7 @@ import torch
 from PIL import Image
 
 if TYPE_CHECKING:
+    from car_smart_assist.config.policy import PolicyConfig
     from car_smart_assist.perception.weather_attention import WeatherAttentionPredictor
 
 from car_smart_assist.advisory.generator import AdvisoryGenerator
@@ -22,6 +23,7 @@ from car_smart_assist.advisory.schema import AdvisoryResult, PerceptionResult
 from car_smart_assist.config.visibility import MODEL_DEFAULTS, validate_input_size
 from car_smart_assist.config.weather import load_weather_config
 from car_smart_assist.data.image_input import ImageFrame, ImageInput, to_rgb_uint8
+from car_smart_assist.perception.geometry.evidence import GeometrySource, attach_geometry
 from car_smart_assist.perception.visibility.gate import (
     VisibilityGate,
     VisibilityLevel,
@@ -53,6 +55,7 @@ class PipelineResult:
     timings_ms: dict[str, float] = field(default_factory=dict)
     # 记录跳过或失败的阶段。空字典只表示本次没有记录跳过项。
     skipped: dict[str, str] = field(default_factory=dict)
+    geometry: dict[str, Any] | None = None
 
     @property
     def blocked(self) -> bool:
@@ -69,6 +72,7 @@ class PipelineResult:
             "timings_ms": {k: round(v, 2) for k, v in self.timings_ms.items()},
             "skipped": dict(self.skipped),
             "blocked": self.blocked,
+            **({"geometry": deepcopy(self.geometry)} if self.geometry is not None else {}),
         }
 
 
@@ -133,6 +137,7 @@ class InferencePipeline:
         weather_checkpoint: str | Path | None = None,
         weather_config: str | Path | None = None,
         weather_loss: str = "focal",
+        *, advisory_policy: PolicyConfig | None = None,
     ) -> InferencePipeline:
         """按配置构建管线。
 
@@ -292,7 +297,12 @@ class InferencePipeline:
         return cls(
             scorer=scorer,
             gate=VisibilityGate.from_config(visibility_cfg),
-            generator=AdvisoryGenerator(advisory_cfg),
+            generator=AdvisoryGenerator(
+                advisory_cfg,
+                policy_config=advisory_policy,
+                # Bind the root now. Policy loading stays lazy and cannot affect BLIND handling.
+                policy_path=None if advisory_policy is not None else root.resolve() / "configs/model/advisory_llm.yaml",
+            ),
             predictor=predictor,
             predictor_unavailable_reason=predictor_unavailable_reason,
             weather_predictor=weather_predictor,
@@ -324,16 +334,25 @@ class InferencePipeline:
             raise RuntimeError(
                 f"门控评分数量不匹配：输入 {len(images)} 帧，得到 {len(scores)} 个分数"
             )
-        return self.gate.judge_many(scores)
+        verdicts = list(self.gate.judge_many(scores))
+        if len(verdicts) != len(images):
+            raise RuntimeError(
+                f"门控判定数量不匹配：输入 {len(images)} 帧，得到 {len(verdicts)} 个判定"
+            )
+        return verdicts
 
     # --- 主流程 ---
 
-    def run(self, image: ImageInput) -> PipelineResult:
-        """单帧推理。"""
-        return self.run_batch([image])[0]
+    def run(
+        self, image: ImageInput, *, geometry_source: GeometrySource | None = None,
+    ) -> PipelineResult:
+        """单帧推理。外部几何来源只在本次调用中生效。"""
+        if geometry_source is None:
+            return self.run_batch([image])[0]
+        return self.run_batch([image], geometry_source=geometry_source)[0]
 
     def run_batch(
-        self, images: Sequence[ImageInput]
+        self, images: Sequence[ImageInput], *, geometry_source: GeometrySource | None = None,
     ) -> list[PipelineResult]:
         """批量推理。门控阶段真正批量执行；感知阶段按 predictor 的接口走。"""
         if isinstance(images, np.ndarray) and images.ndim != 4:
@@ -345,6 +364,7 @@ class InferencePipeline:
         results = [PipelineResult() for _ in images]
         arrays: list[np.ndarray] = []
         valid_results: list[PipelineResult] = []
+        valid_inputs: list[ImageInput] = []
         for image, result in zip(images, results, strict=True):
             try:
                 array = _to_array(image)
@@ -354,6 +374,7 @@ class InferencePipeline:
                 continue
             arrays.append(array)
             valid_results.append(result)
+            valid_inputs.append(image)
 
         # --- ① 门控 ---
         t0 = time.perf_counter()
@@ -380,7 +401,7 @@ class InferencePipeline:
                 r.skipped.setdefault("gate", "门控未产出结果")
 
         # --- ② 感知（只对没被阻断的帧）---
-        for array, r in zip(arrays, valid_results, strict=True):
+        for image, array, r in zip(valid_inputs, arrays, valid_results, strict=True):
             if self.scorer is not None and "gate" in r.skipped:
                 r.skipped["perception"] = "能见度门控失败，已跳过感知"
                 continue
@@ -445,6 +466,17 @@ class InferencePipeline:
                 logger.exception("感知阶段失败")
                 r.skipped["perception"] = f"感知阶段异常: {type(exc).__name__}: {exc}"
             r.timings_ms["perception"] = (time.perf_counter() - t1) * 1000.0
+
+            if geometry_source is not None and r.perception is not None:
+                started = time.perf_counter()
+                try:
+                    enriched = deepcopy(r.perception)
+                    r.geometry = attach_geometry(enriched, image, array, geometry_source)
+                    r.perception = enriched
+                except Exception:  # noqa: BLE001
+                    logger.exception("几何证据异常，保留原始检测结果")
+                    r.geometry = {"status": "invalid_evidence"}
+                r.timings_ms["geometry"] = (time.perf_counter() - started) * 1000.0
 
         # --- ③ 建议 ---
         t2 = time.perf_counter()

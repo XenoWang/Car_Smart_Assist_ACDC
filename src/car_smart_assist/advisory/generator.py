@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 from car_smart_assist.advisory.policy.handover_rules import evaluate_handover
@@ -36,10 +37,18 @@ class AdvisoryGenerator:
             模板路径要长期保留：LLM 失效时由它固定兜底。
     """
 
-    def __init__(self, cfg: dict[str, Any] | None = None, llm_backend: Any | None = None) -> None:
+    def __init__(
+        self, cfg: dict[str, Any] | None = None, llm_backend: Any | None = None,
+        *, policy_config: PolicyConfig | None = None, policy_path: Path | None = None,
+    ) -> None:
+        if policy_config is not None and policy_path is not None:
+            raise ValueError("已锁定的接管策略不能同时指定策略文件")
+        if policy_config is not None and cfg is not None and "policy" in cfg:
+            raise ValueError("已锁定的接管策略不能叠加临时覆盖")
         self.cfg = cfg or {}
         self.llm_backend = llm_backend
-        self._policy_config: PolicyConfig | None = None
+        self._policy_config: PolicyConfig | None = policy_config
+        self._policy_path = policy_path
 
     # --- 门控驱动的路径（已实现，安全关键）---
 
@@ -83,13 +92,14 @@ class AdvisoryGenerator:
     def from_perception(self, perception: PerceptionResult) -> AdvisoryResult:
         """只依据传入的识别结果给出风险与接管请求，不调用语言模型决策。"""
         if self._policy_config is None:
-            self._policy_config = load_policy_config(self.cfg.get("policy"))
+            self._policy_config = load_policy_config(self.cfg.get("policy"), path=self._policy_path)
         decision = evaluate_handover(perception, self._policy_config)
         return AdvisoryResult(
             should_takeover=decision.should_takeover,
             risk_level=decision.risk.risk_level,
             text=render_policy(decision),
-            evidence=[*decision.risk.reasons, *decision.reasons],
+            # The same weather reason belongs to both structured routes. Display it once.
+            evidence=list(dict.fromkeys([*decision.risk.reasons, *decision.reasons])),
             source="policy",
             policy_details=decision.to_dict(),
         )

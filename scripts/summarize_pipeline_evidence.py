@@ -208,22 +208,59 @@ def write_csv(path, fields, rows):
         writer.writerows(rows)
 
 
+def coverage_report(args):
+    # Load annotations only in this offline command, never from the driving pipeline.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    from car_smart_assist.evaluation.coverage import kitti_coverage, paired_coverage
+
+    def lines(data):
+        for line in data.decode("utf-8-sig").splitlines():
+            row = json.loads(line, parse_constant=reject_constant)
+            check_finite(row)
+            if not isinstance(row, dict):
+                raise ValueError("覆盖统计需要逐帧对象")
+            yield row
+
+    data = args.input.read_bytes()
+    if args.kitti_coverage:
+        summary, rows = kitti_coverage(lines(data))
+    else:
+        payload = json.loads(data.decode("utf-8-sig"), parse_constant=reject_constant)
+        check_finite(payload)
+        reference = args.detection_frames.read_bytes()
+        summary, rows = paired_coverage(payload, lines(reference), arm=args.arm)
+        summary["detection_frames_sha256"] = hashlib.sha256(reference).hexdigest()
+    summary["input_sha256"] = hashlib.sha256(data).hexdigest()
+    return summary, [{key: raw(value) for key, value in row.items()} for row in rows]
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="整理已有pipeline输出，不重新推理")
     parser.add_argument("--input", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    coverage = parser.add_mutually_exclusive_group()
+    coverage.add_argument("--detection-frames", type=Path, help="已封存的同帧检测与评分 JSONL")
+    coverage.add_argument("--kitti-coverage", action="store_true", help="汇总 KITTI 逐帧关联记录")
+    parser.add_argument("--arm", default="candidate", help="已封存检测记录中的模型分组")
     args = parser.parse_args(argv)
     try:
         if args.output.exists():
             raise ValueError(f"输出目录已存在，拒绝覆盖：{args.output}")
-        summary, frame_rows, object_rows = build_report(args.input.read_bytes())
+        paired = args.detection_frames is not None or args.kitti_coverage
+        if paired:
+            summary, frame_rows = coverage_report(args)
+        else:
+            summary, frame_rows, object_rows = build_report(args.input.read_bytes())
         summary["input_path"] = str(args.input.resolve())
         args.output.mkdir(parents=True, exist_ok=False)
         (args.output / "summary.json").write_text(
             json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-        write_csv(args.output / "frames_review.csv", FRAME_FIELDS, frame_rows)
-        write_csv(args.output / "objects_review.csv", OBJECT_FIELDS, object_rows)
-    except (OSError, ValueError, csv.Error) as exc:
+        if paired:
+            write_csv(args.output / "coverage.csv", list(frame_rows[0]), frame_rows)
+        else:
+            write_csv(args.output / "frames_review.csv", FRAME_FIELDS, frame_rows)
+            write_csv(args.output / "objects_review.csv", OBJECT_FIELDS, object_rows)
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, csv.Error) as exc:
         print(f"证据统计失败：{exc}", file=sys.stderr)
         return 2
     print(f"结果已保存：{args.output}")

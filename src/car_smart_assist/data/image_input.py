@@ -42,6 +42,9 @@ class ImageFrame:
     height: int | None = None
     row_strides: tuple[int, ...] | None = None
     dtype: str | np.dtype | type | None = None
+    # Optional capture identity for synchronized geometry. Pixel decoding ignores both.
+    frame_id: str | None = None
+    capture_ns: int | None = None
 
 
 ImageInput: TypeAlias = ImageData | ImageFrame

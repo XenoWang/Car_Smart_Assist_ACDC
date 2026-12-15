@@ -23,7 +23,8 @@ from car_smart_assist.perception.visibility.dataset import (  # noqa: E402
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="端到端管线演示")
-    p.add_argument("--config", default="configs/model/visibility.yaml")
+    p.add_argument("--config", default=None)
+    p.add_argument("--recovery-dir", type=Path, help="显式选择可信的独立三模型恢复目录")
     p.add_argument("--checkpoint", default=None, help="门控权重，默认取配置里的路径")
     p.add_argument("--image", action="append", default=None, help="指定图像，可重复")
     p.add_argument("--image-range", nargs=2, type=float, metavar=("MIN", "MAX"),
@@ -31,11 +32,19 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--synthetic", action="store_true", help="额外跑合成退化对照")
     p.add_argument("--device", default=None)
     p.add_argument("--weather-config", default=None, help="新天气模型配置；省略时沿用当前默认天气模型")
-    p.add_argument("--weather-loss", choices=("focal", "asl"), default="focal", help="用于金字塔天气候选；注意力候选固定使用 ASL")
+    p.add_argument("--weather-loss", choices=("focal", "asl"), default=None, help="用于金字塔天气候选；注意力候选固定使用 ASL")
     p.add_argument("--weather-checkpoint", default=None, help="指定天气权重，默认从所选配置读取")
     p.add_argument("--json", action="store_true")
     p.add_argument("--log-level", default="WARNING")
     args = p.parse_args()
+    if args.recovery_dir is not None and any(
+        v is not None for v in (args.config, args.checkpoint, args.weather_config, args.weather_checkpoint, args.weather_loss)
+    ):
+        p.error("--recovery-dir 不能与其他模型配置或权重覆盖混用")
+    if args.weather_loss is None:
+        args.weather_loss = "focal"
+    if args.config is None:
+        args.config = "configs/model/visibility.yaml"
     if args.image_range is not None:
         low, high = args.image_range
         if not np.isfinite([low, high, high - low]).all() or high <= low:
@@ -75,13 +84,19 @@ def main() -> int:
 
     try:
         root = Path(__file__).resolve().parents[1]
-        cfg = yaml.safe_load((root / args.config).read_text(encoding="utf-8"))["visibility"]
+        if getattr(args, "recovery_dir", None) is not None:
+            from car_smart_assist.inference.recovery import load_recovery_pipeline
 
-        pipe = InferencePipeline.from_config(
-            cfg, project_root=root, checkpoint=args.checkpoint, device=args.device,
-            weather_config=args.weather_config, weather_loss=args.weather_loss,
-            weather_checkpoint=args.weather_checkpoint,
-        )
+            pipe = load_recovery_pipeline(args.recovery_dir, project_root=root, device=args.device)
+            cfg = pipe.cfg["visibility"]
+        else:
+            cfg = yaml.safe_load((root / args.config).read_text(encoding="utf-8"))["visibility"]
+
+            pipe = InferencePipeline.from_config(
+                cfg, project_root=root, checkpoint=args.checkpoint, device=args.device,
+                weather_config=args.weather_config, weather_loss=args.weather_loss,
+                weather_checkpoint=args.weather_checkpoint,
+            )
 
         if args.image:
             value_range = getattr(args, "image_range", None)

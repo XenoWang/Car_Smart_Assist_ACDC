@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from math import isfinite
 from pathlib import Path
 from types import MappingProxyType
@@ -29,6 +31,17 @@ class PolicyConfig:
     require_handover_head: bool
     weather_handover_enabled: bool
     weather_handover_conditions: tuple[str, ...]
+
+    def fingerprint(self) -> str:
+        """Hash the validated, effective rules, independent of YAML formatting or backend settings."""
+        resolved = {}
+        for item in fields(self):
+            value = getattr(self, item.name)
+            resolved[item.name] = dict(value) if isinstance(value, Mapping) else value
+        encoded = json.dumps(
+            resolved, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
+        ).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
 
     @classmethod
     def from_mapping(cls, cfg: Mapping[str, Any]) -> PolicyConfig:

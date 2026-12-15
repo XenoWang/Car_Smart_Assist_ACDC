@@ -1,8 +1,33 @@
-# 距离和方向的候选标签
+# 单帧目标几何证据与候选标签
 
-以下是设计和数据观察。当前逐帧检测器只输出类别、框和置信度，风险规则用缺失值表示距离和方向。这里保留旧方案的参考系、掩码和适用条件，方便核对历史讨论。[现用标签](label_spec.md) · [风险与接管](handover_policy.md)
+## 使用已同步的外部证据
 
-[方向与几何](#方向与几何输入) · [距离、分桶与缺失值](#距离标签)
+[推理管线](../src/car_smart_assist/inference/pipeline.py) 可在一次 `run` 或 `run_batch` 调用中显式接入一个 [GeometrySource](../src/car_smart_assist/perception/geometry/evidence.py)。YOLO 仍然提供原图类别、边界框和置信度。外部适配器负责传感器同步、标定、对象关联以及运动方向判定。只有应用已经信任的适配器才能接入，模块内不认证设备身份。没有来源时保持原有输出。
+
+~~~python
+from car_smart_assist.data.image_input import ImageFrame
+from car_smart_assist.perception.geometry.evidence import GeometrySource
+
+# adapter 由接入方提供，lookup 返回采集时绑定的 GeometryPacket 或 None。
+source = GeometrySource(adapter.source_id, adapter.calibration_id, adapter.lookup)
+frame = ImageFrame(rgb, frame_id=sample.frame_id, capture_ns=sample.capture_ns)
+result = pipeline.run(frame, geometry_source=source)
+~~~
+
+1. 采集端使用带有相机或录制命名空间的帧编号和同一时钟的非负纳秒时间。管线对解码后原尺寸的 RGB8 数据计算 `rgb_digest`，包括宽高。适配器收到 `FrameKey` 和不可变的 `DetectionKey` 元组。返回包的帧编号、时间、图像摘要、来源和标定版本必须逐项一致。不要把本次查询的帧信息抄给未同步的旧观测。
+2. `DetectionKey` 使用类别及原图浮点 `(x1, y1, x2, y2)`。外部适配器把自己的测量可靠地关联到对应的键，匹配不明时省略该目标。返回顺序可变。不按数组下标或最近框猜测关联。类别不符、未知框、参考系不符或帧身份不符时拒绝整包。重复框或同一目标收到多份观测时不采用该目标。已有原生几何字段不被覆盖或拼接。
+3. `GeometryPacket(frame, source_id, calibration_id, reference, measurements)` 的 `reference` 必须显式声明为 `EGO_RANGE`。它表示自车后轴中心到目标接地点的地面距离，单位米。`Measurement(target, distance_m, distance_uncertainty_m, direction)` 有距离时必须同时提供有限的非负 1σ 不确定度，距离必须为有限正数。缺距离和不确定度时仍可传入经过确认的方向。方向枚举为 `TargetDirection.LEADING`、`ONCOMING` 或 `UNKNOWN`。未知方向下的有效测距可作为部分证据，照常保留无法判断与接管。
+4. 每次独立匹配，坏帧、门控阻断和无目标不向外部查询。请求异常、无证据和无效值保留原始检测。`PipelineResult.geometry` 提供本次匹配状态。`processed` 的 `targets` 与当前帧目标同序，`matched` 表示字段齐备，`partial` 表示只提供了部分证据。最终可信度看 `advisory.policy_details.risk.reliable`，原置信度和相对距离不确定度门槛照常执行。未启用来源时不增加几何输出键。
+
+**标注边界。** [KITTI 三维检测基准](https://www.cvlibs.net/datasets/kitti/eval_object.php?obj_benchmark=3d)的[开发工具说明](https://github.com/bostondiditeam/kitti/blob/master/resources/devkit_object/readme.txt)将三维位置定义在相机坐标系，`rotation_y` 表示绕相机 Y 轴的静态朝向。校正左彩色图可用 P2 检查几何对应。没有经核实的相机到后轴标定、测距误差和运动观测时，不能用相机 Z、朝向角或图像左右位置填充接管依据。下文的时序学习、距离头及标注筛选为历史候选设计，未用于在线推断。
+
+[方向与几何](#方向与几何输入) · [距离、分桶与缺失值](#距离标签) · [风险与接管](handover_policy.md)
+
+### 同一目标存在两份有效观测
+
+原检测已有几何字段时，外部证据不得改写原值或跨来源拼接。双方共同给出的已知方向不一致、有效距离不一致，或同一距离的两份已知不确定度不同，均标记冲突。采用数值一致性检查，不引入未经标定的误差容忍区间。未提供的字段不构成矛盾。来源不可信、帧不匹配、重复或测量无效时不引入新的可信观测。
+
+发生冲突的目标仍保留 `already_populated` 状态。通过 `geometry.conflicting_targets` 查看索引，`perception.geometry_conflicts` 保存对应的外部观测。原检测框和置信度保持不变。策略记录 `geometry_conflict`、判定无法可靠判断并请求接管。达到原置信度门槛时分别对两份观测应用原有的方向、距离、天气和不确定度规则，保留可确认的最高风险。无冲突时不增加冲突字段。
 
 ## 方向与几何输入
 

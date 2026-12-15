@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -234,6 +235,63 @@ def archive_checkpoints(run, *, clear=False):
             path.unlink()
 
 
+def _persist_completed_summary(path: Path, metadata: dict, state: dict) -> str:
+    """Publish the already-completed step without loading a model or claiming new metrics."""
+    old = path.read_bytes() if path.is_file() else None
+    previous = json.loads(old) if old is not None else {}
+    if not isinstance(previous, dict):
+        raise ValueError("Invalid detection validation summary")
+    epochs = state["epoch"] + 1
+    matching = (
+        previous.get("epochs_completed") == epochs
+        and previous.get("best_checkpoint_sha256") == state["best_checkpoint_sha256"]
+        and previous.get("checkpoint_sha256", state["checkpoint_sha256"]) == state["checkpoint_sha256"]
+        and previous.get("dataset_signature", metadata["dataset_signature"]) == metadata["dataset_signature"]
+    )
+    summary = {**metadata, **previous} if matching else dict(metadata)
+    summary.update(
+        no_op=True, training_complete=True, manual_stop=False,
+        termination_reason="budget_completed" if epochs == metadata["train_args"]["epochs"] else "early_stopping",
+        epochs_completed=epochs, total_epochs_completed=metadata["epochs_before_run"] + epochs,
+        best_checkpoint=str(path.parent / "weights/best.pt"),
+        best_checkpoint_sha256=state["best_checkpoint_sha256"],
+        checkpoint_sha256=state["checkpoint_sha256"],
+        training_segment=metadata["training_segment"],
+        model_selection_contract=metadata["model_selection_contract"],
+    )
+    summary.setdefault("validation_metrics", None)
+    text = json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False)
+    payload = text.encode("utf-8")
+    if payload == old:
+        return text
+    if old is not None and not matching:
+        # A previous step's metrics cannot be attributed to the completed checkpoint.
+        history = path.parent / "history"
+        history.mkdir(exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=history, prefix="validation_summary_", suffix=".json", delete=False) as backup:
+            backup.write(old)
+            backup.flush()
+            os.fsync(backup.fileno())
+        if Path(backup.name).read_bytes() != old:
+            raise OSError("Detection summary backup readback mismatch")
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", suffix=".tmp", delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if temporary.read_bytes() != payload or (path.read_bytes() if path.exists() else None) != old:
+            raise OSError("Detection summary changed before publication")
+        temporary.replace(path)
+        if path.read_bytes() != payload:
+            raise OSError("Detection summary readback mismatch")
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    return text
+
+
 def main() -> int:
     started_ns = time.time_ns()
     parser = argparse.ArgumentParser(description="Fixed-seed ACDC YOLO training")
@@ -315,20 +373,11 @@ def main() -> int:
                 ),
             }
             if plan.get("no_op"):
-                state = plan["resume_state"]
-                summary_path = run / "validation_summary.json"
-                summary = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.is_file() else {}
-                summary.update(
-                    no_op=True, training_complete=True, manual_stop=False,
-                    termination_reason="budget_completed" if state["epoch"] + 1 == train["epochs"] else "early_stopping",
-                    epochs_completed=state["epoch"] + 1,
-                    best_checkpoint=str(run / "weights/best.pt"),
-                    best_checkpoint_sha256=state["best_checkpoint_sha256"],
-                    checkpoint_sha256=state["checkpoint_sha256"],
-                    training_segment=plan["training_segment"],
+                text = _persist_completed_summary(
+                    run / "validation_summary.json", metadata, plan["resume_state"]
                 )
                 controller.accept_resume()
-                print(json.dumps(summary, ensure_ascii=False, indent=2))
+                print(text)
                 return STOP_EXIT_CODE if controller.requested else 0
             run.mkdir(parents=True, exist_ok=True)
             model = load_yolo_model(root, plan["checkpoint"])

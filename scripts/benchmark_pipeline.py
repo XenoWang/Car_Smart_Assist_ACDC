@@ -345,8 +345,11 @@ def _branch_state(result: dict | None, result_error: str | None = None) -> dict:
         "road_obstacle_detection": "available" if
         perception.get("road_obstacle_detection_available") is True and
         "perception" not in skipped else "unavailable",
-        "advisory": "available" if isinstance(advisory, dict) and
-        type(advisory.get("should_takeover")) is bool and advisory.get("text") else "unavailable",
+        # A policy may legitimately request takeover. Only the fallback source denotes failure.
+        "advisory": "available" if (
+            isinstance(advisory, dict) and advisory.get("source") != "fallback"
+            and type(advisory.get("should_takeover")) is bool and advisory.get("text")
+        ) else "unavailable",
     }
     if blind:
         for name in ("weather", "object_detection", "road_obstacle_detection"):

@@ -149,19 +149,8 @@ def assess_risk(perception: PerceptionResult | None, config: PolicyConfig) -> Ri
     elif not objects and perception.object_detection_available is True:
         result.reasons.append("本帧检测已完成，未检出交通目标")
 
-    for index, target in enumerate(objects):
-        prefix = f"目标[{index}]"
-        if not isinstance(target, TargetObject):
-            unknown("target_invalid", f"{prefix}结构无效")
-            continue
-        if not isinstance(target.category, str) or not target.category.strip():
-            unknown("category_unknown", f"{prefix}类别未知")
-        if not valid_confidence(target.confidence) or (
-            target.confidence < config.min_confidence_for_clear
-        ):
-            unknown("target_confidence_low", f"{prefix}识别原始置信度不足")
-            continue
-
+    def assess_geometry(index: int, prefix: str, target: TargetObject) -> None:
+        nonlocal primary_distance
         try:
             direction = TargetDirection(target.direction)
         except (ValueError, TypeError):
@@ -175,24 +164,24 @@ def assess_risk(perception: PerceptionResult | None, config: PolicyConfig) -> Ri
         distance = target.distance_m
         if not finite_number(distance) or distance < 0:
             unknown("distance_unknown", f"{prefix}距离缺失或无效")
-            continue
+            return
         uncertainty = target.distance_uncertainty_m
         margin = 0.0
         if uncertainty is None:
             if config.require_distance_uncertainty:
                 unknown("distance_uncertainty_missing", f"{prefix}缺少距离不确定度")
-                continue
+                return
         elif not finite_number(uncertainty) or uncertainty < 0:
             unknown("distance_uncertainty_invalid", f"{prefix}距离不确定度无效")
-            continue
+            return
         else:
             if uncertainty > config.max_distance_uncertainty_ratio * distance:
                 unknown("distance_uncertainty_high", f"{prefix}距离估计不确定度过大")
-                continue
+                return
             margin = config.uncertainty_sigma * uncertainty
             if not finite_number(margin):
                 unknown("distance_margin_invalid", f"{prefix}距离不确定度计算溢出")
-                continue
+                return
 
         conservative_distance = max(0.0, distance - margin)
         adjusted_distance = conservative_distance / weather_multiplier / direction_factor
@@ -222,6 +211,41 @@ def assess_risk(perception: PerceptionResult | None, config: PolicyConfig) -> Ri
             f"保守距离 {conservative_distance:.1f} 米，天气倍率 {weather_multiplier:g}、"
             f"方向倍率 {direction_factor:g}，距离规则等级 {level.value}",
         )
+
+    conflicts: dict[int, TargetObject] = {}
+    if not isinstance(perception.geometry_conflicts, dict):
+        unknown("geometry_conflict_invalid", "外部几何冲突记录无效")
+    else:
+        for key, reading in perception.geometry_conflicts.items():
+            if type(key) is not int or not 0 <= key < len(objects) or not isinstance(reading, TargetObject):
+                unknown("geometry_conflict_invalid", "外部几何冲突记录无法对应到检测目标")
+                continue
+            original = objects[key]
+            if (
+                not isinstance(original, TargetObject) or original.category != reading.category
+                or original.bbox != reading.bbox or original.confidence != reading.confidence
+            ):
+                unknown("geometry_conflict_invalid", f"目标[{key}]冲突记录与原检测不符")
+                continue
+            conflicts[key] = reading
+            unknown("geometry_conflict", f"目标[{key}]同帧几何观测不一致，无法可靠判断")
+
+    for index, target in enumerate(objects):
+        prefix = f"目标[{index}]"
+        if not isinstance(target, TargetObject):
+            unknown("target_invalid", f"{prefix}结构无效")
+            continue
+        if not isinstance(target.category, str) or not target.category.strip():
+            unknown("category_unknown", f"{prefix}类别未知")
+        if not valid_confidence(target.confidence) or (
+            target.confidence < config.min_confidence_for_clear
+        ):
+            unknown("target_confidence_low", f"{prefix}识别原始置信度不足")
+            continue
+
+        assess_geometry(index, prefix, target)
+        if index in conflicts:
+            assess_geometry(index, f"{prefix}外部观测", conflicts[index])
 
     if result.unavailable_reasons and result.risk_level is RiskLevel.NONE:
         result.risk_level = RiskLevel.UNKNOWN

@@ -36,7 +36,7 @@ class RiskLevel(str, Enum):
 
 
 class TargetDirection(str, Enum):
-    """目标方向。由序列时序推导，见 docs/label_spec.md 4.1。"""
+    """目标相对运动方向。需要可信观测，不能用图像左右位置或静态朝向代替。"""
 
     LEADING = "leading"    # 同向（前车）
     ONCOMING = "oncoming"  # 对向（来车）
@@ -109,8 +109,16 @@ class PerceptionResult:
     object_detection_classes: tuple[str, ...] = ()
     # 本帧是否成功运行支持道路障碍候选的检测器；不代表覆盖所有未知物体。
     road_obstacle_detection_available: bool = False
+    # Same-frame alternative readings, keyed by the unchanged native detection index.
+    geometry_conflicts: dict[int, TargetObject] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
+        conflict_fields: dict[str, Any] = {}
+        if self.geometry_conflicts:
+            conflict_fields["geometry_conflicts"] = {
+                str(i): obj.to_dict() if isinstance(obj, TargetObject) else None
+                for i, obj in self.geometry_conflicts.items()
+            } if isinstance(self.geometry_conflicts, dict) else None
         return _json_value({
             "visibility_level": self.visibility_level,
             "visibility_confidence_multiplier": self.visibility_confidence_multiplier,
@@ -126,6 +134,7 @@ class PerceptionResult:
             "object_detection_available": self.object_detection_available,
             "object_detection_classes": self.object_detection_classes,
             "road_obstacle_detection_available": self.road_obstacle_detection_available,
+            **conflict_fields,
         })
 
     def effective_confidence(self, raw: float) -> float:
