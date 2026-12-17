@@ -26,6 +26,11 @@ def yolo_model_selection_contract(cfg, manifest):
     """选best的AP口径；部署操作点阈值不参与扫分。"""
     inference = cfg["inference"]
     joint = bool(manifest.get("joint_supervision"))
+    align = cfg.get("night_grid_alignment", False)
+    if type(align) is not bool:
+        raise ValueError("YOLO night_grid_alignment must be boolean")
+    if align and not joint:
+        raise ValueError("Night grid alignment requires joint supervision")
     return {
         "schema_version": 1,
         "postprocess_version": YOLO_POSTPROCESS_VERSION,
@@ -46,6 +51,8 @@ def yolo_model_selection_contract(cfg, manifest):
             "source_weights": dict(manifest["source_weights"]),
             "valid_roi_ids": list(manifest["valid_roi_ids"]),
             "foreground_exclusive": cfg.get("joint_foreground_exclusive", True),
+            # Bind the training transform on resume, preserving every pre-existing default contract.
+            **({"night_grid_alignment": "v1"} if align else {}),
         } if joint else None,
     }
 
@@ -82,7 +89,10 @@ def load_yolo_config(path: Path) -> dict[str, Any]:
             raise ValueError("YOLO epochs/imgsz/batch must be positive")
         if not isinstance(train["deterministic"], bool):
             raise ValueError("YOLO deterministic must be boolean")
-        for name in ("enabled_for_inference", "joint_foreground_exclusive", "evaluation_matches_prediction"):
+        for name in (
+            "enabled_for_inference", "joint_foreground_exclusive", "evaluation_matches_prediction",
+            "night_grid_alignment",
+        ):
             if name in cfg and not isinstance(cfg[name], bool):
                 raise ValueError(f"YOLO {name} must be boolean")
         extra = train.get("resume_extra_epochs")

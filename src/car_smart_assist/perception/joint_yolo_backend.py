@@ -53,7 +53,7 @@ def native_roi(row, manifest):
 
 
 class JointDataset(YOLODataset):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, night_grid_alignment=False, **kwargs):
         options = signature(BaseDataset.__init__).bind_partial(
             self, *args, **{key: value for key, value in kwargs.items() if key not in ("data", "task")}
         ).arguments
@@ -62,6 +62,13 @@ class JointDataset(YOLODataset):
             validate_joint_dataset_options(vars(hyp))
         validate_joint_dataset_options(options)
         self.manifest, self.index = load_joint_index(kwargs["data"])
+        if type(night_grid_alignment) is not bool:
+            raise ValueError("night_grid_alignment must be boolean")
+        self.night_grid_alignment = night_grid_alignment
+        if night_grid_alignment:
+            names = [item["name"] for item in self.manifest["classes"]]
+            if len(names) != 9 or names[0] != "car" or names[5] != "person" or names[8] != "road_obstacle":
+                raise ValueError("Night grid alignment requires the joint car/person class order")
         super().__init__(*args, **kwargs)
 
     def __getitem__(self, item):
@@ -94,7 +101,12 @@ class JointDataset(YOLODataset):
             )
             roi = np.zeros((target_height, target_width), dtype=np.uint8)
             roi[top : top + unpad_height, left : left + unpad_width] = resized
+        content_hw = labels["img"].shape[:2] if self.night_grid_alignment and self.augment else None
         sample = self.transforms(labels)
+        if content_hw is not None:
+            from car_smart_assist.perception.night_grid import align_night_sample
+
+            align_night_sample(sample, row, content_hw)
         height, width = sample["img"].shape[-2:]
         if roi is None:
             roi = np.ones((height, width), dtype=np.uint8)
@@ -300,6 +312,10 @@ def joint_trainer(resume_state, foreground_exclusive=True, *, selection_contract
                 imgsz=args.imgsz,
                 batch_size=batch or args.batch,
                 augment=mode == "train",
+                night_grid_alignment=(
+                    mode == "train"
+                    and (selection_contract.get("joint_selection") or {}).get("night_grid_alignment") == "v1"
+                ),
                 hyp=args,
                 rect=mode != "train",
                 stride=32,
