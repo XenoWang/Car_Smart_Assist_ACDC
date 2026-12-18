@@ -9,7 +9,7 @@ import torch
 
 
 def accumulation(batch_index: int, schedule: str) -> int:
-    """First 515 microbatches of a new run, or an independent post-warmup window."""
+    """Continuous linear warmup with saturation, or an independent post-warmup window."""
     if batch_index < 0 or schedule not in ("warmup", "steady"):
         raise ValueError("Unknown accumulation schedule or negative index")
     if schedule == "steady":
@@ -41,11 +41,16 @@ def retained(mixed: float, reference: float) -> float | None:
 class GradientWindow:
     """Use the installed scaler and global clip on separate buffers. No optimizer or step."""
 
-    def __init__(self, parameters, *, amp: bool, schedule: str):
+    def __init__(self, parameters, *, amp: bool, schedule: str, init_scale: float = 65536.0,
+                 capture_unscaled: bool = False):
         accumulation(0, schedule)
         self.schedule = schedule
         self.amp = amp
-        self.scaler = torch.amp.GradScaler("cuda", enabled=amp)
+        if not math.isfinite(init_scale) or init_scale < 1 or math.frexp(init_scale)[0] != 0.5 or init_scale > 65536:
+            raise ValueError("Expected a power of two between 1 and 65536")
+        self.scaler = torch.amp.GradScaler("cuda", init_scale=float(init_scale), enabled=amp)
+        self.capture_unscaled = capture_unscaled
+        self.unscaled = None
         if amp and not self.scaler.is_enabled():
             raise RuntimeError("CUDA gradient scaling unavailable")
         self.buffers = [torch.empty_like(p, requires_grad=False) for p in parameters]
@@ -60,6 +65,7 @@ class GradientWindow:
     def add(self, index: int, gradients, finite: bool):
         if index != self.next_index:
             raise ValueError("Missing, repeated or out-of-order microbatch")
+        self.unscaled = None
         with torch.no_grad():
             for p, g in zip(self.buffers, gradients, strict=True):
                 if p.shape != g.shape or g.dtype != p.dtype or g.device != p.device:
@@ -93,6 +99,9 @@ class GradientWindow:
             assert self.first_bad is None
             # Frozen scale is a power of two. Independently check unscale on the entire vector.
             assert torch.equal(unscaled, before / self.scale)
+            if self.capture_unscaled:
+                # _flat concatenates into fresh storage before the in-place clip.
+                self.unscaled = unscaled
             norm = float(unscaled.double().norm())
             expected = min(1.0, 10.0 / (norm + 1e-6))
             actual = torch.nn.utils.clip_grad_norm_(self.buffers, 10.0, error_if_nonfinite=True)
