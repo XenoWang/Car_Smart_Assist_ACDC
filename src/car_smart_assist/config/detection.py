@@ -31,6 +31,13 @@ def yolo_model_selection_contract(cfg, manifest):
         raise ValueError("YOLO night_grid_alignment must be boolean")
     if align and not joint:
         raise ValueError("Night grid alignment requires joint supervision")
+    mix = None
+    if "night_mix_v2" in cfg:
+        from car_smart_assist.data.night_mix_training import night_mix_identity
+
+        mix = night_mix_identity(cfg)
+        if not joint or manifest["known_class_count"] != 8:
+            raise ValueError("Night mix requires joint supervision of eight traffic classes")
     return {
         "schema_version": 1,
         "postprocess_version": YOLO_POSTPROCESS_VERSION,
@@ -53,6 +60,7 @@ def yolo_model_selection_contract(cfg, manifest):
             "foreground_exclusive": cfg.get("joint_foreground_exclusive", True),
             # Bind the training transform on resume, preserving every pre-existing default contract.
             **({"night_grid_alignment": "v1"} if align else {}),
+            **({"night_mix_v2": mix} if mix is not None else {}),
         } if joint else None,
     }
 
@@ -95,6 +103,10 @@ def load_yolo_config(path: Path) -> dict[str, Any]:
         ):
             if name in cfg and not isinstance(cfg[name], bool):
                 raise ValueError(f"YOLO {name} must be boolean")
+        if "night_mix_v2" in cfg:
+            from car_smart_assist.data.night_mix_training import night_mix_identity
+
+            night_mix_identity(cfg)
         extra = train.get("resume_extra_epochs")
         if extra is not None and (type(extra) is not int or extra <= 0):
             raise ValueError("YOLO resume_extra_epochs must be null or a positive integer")

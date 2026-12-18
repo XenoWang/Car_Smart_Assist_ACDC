@@ -11,6 +11,7 @@ class MaskedClassificationLoss(nn.Module):
     def __init__(self, foreground_exclusive=True):
         super().__init__()
         self.valid = None
+        self.blocked = None
         self.weights = None
         self.foreground_exclusive = foreground_exclusive
 
@@ -25,6 +26,10 @@ class MaskedClassificationLoss(nn.Module):
             # 未标注背景位置仍由来源／ROI限制监督；正样本位置可监督其他类别为负。
             positives = positives.any(dim=-1, keepdim=True)
         allowed = self.valid | positives
+        # Extra traffic images have no obstacle annotation, including at foreground locations.
+        blocked = getattr(self, "blocked", None)
+        if blocked is not None:
+            allowed = allowed & ~blocked
         return (
             F.binary_cross_entropy_with_logits(predictions, targets, reduction="none")
             * allowed
@@ -33,12 +38,13 @@ class MaskedClassificationLoss(nn.Module):
 
 
 class JointDetectionLoss:
-    def __init__(self, model, obstacle_class, foreground_exclusive=True):
+    def __init__(self, model, obstacle_class, foreground_exclusive=True, *, require_mix=False):
         from ultralytics.utils.loss import v8DetectionLoss
 
         self.base = v8DetectionLoss(model)
         self.base.bce = MaskedClassificationLoss(foreground_exclusive)
         self.obstacle_class = obstacle_class
+        self.require_mix = require_mix
 
     def __call__(self, predictions, batch):
         features = predictions[1] if isinstance(predictions, tuple) else predictions
@@ -54,12 +60,23 @@ class JointDetectionLoss:
         anchors = torch.cat(sampled, dim=1)
         valid = coverage[:, None, :].expand(-1, anchors.shape[1], -1).clone()
         valid[..., self.obstacle_class] &= anchors
-        self.base.bce.valid = valid
-        self.base.bce.weights = batch["source_loss_weight"].to(device)[:, None, None]
+        extra = batch.get("night_mix_extra")
+        if extra is None and getattr(self, "require_mix", False) and torch.is_grad_enabled():
+            raise ValueError("Training with a night mix requires per-sample markers")
+        blocked = None
+        if extra is not None:
+            if extra.dtype != torch.bool or extra.shape != (coverage.shape[0],):
+                raise ValueError("Invalid night mix marker tensor")
+            blocked = torch.zeros_like(coverage)
+            blocked[:, self.obstacle_class] = extra.to(device)
+            blocked = blocked[:, None, :]
         try:
+            self.base.bce.valid = valid
+            self.base.bce.blocked = blocked
+            self.base.bce.weights = batch["source_loss_weight"].to(device)[:, None, None]
             return self.base(predictions, batch)
         finally:
-            self.base.bce.valid = self.base.bce.weights = None
+            self.base.bce.valid = self.base.bce.weights = self.base.bce.blocked = None
 
 
 def preserve_classification_outputs(source, target, known_classes, expected_names):

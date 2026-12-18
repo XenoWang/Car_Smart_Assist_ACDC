@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from inspect import signature
 import json
 import os
@@ -135,6 +136,99 @@ class JointDataset(YOLODataset):
             obstacle_roi=torch.stack([row[1] for row in extra]),
             source_loss_weight=torch.stack([row[2] for row in extra]),
         )
+        return result
+
+
+class NightMixDataset(JointDataset):
+    """Train-only tail of verified samples. Never infer replay membership from a filename."""
+
+    def __init__(self, *args, night_mix, **kwargs):
+        if not kwargs.get("augment") or kwargs.get("rect") or kwargs.get("night_grid_alignment"):
+            raise ValueError("Night mix is restricted to fixed-shape training without grid shifts")
+        from car_smart_assist.data.night_mix import _sha
+
+        if _sha(Path(kwargs["data"]["joint_manifest"])) != night_mix.manifest_sha256:
+            raise ValueError("Training dataset no longer matches the night plan")
+        self.night_mix = night_mix
+        super().__init__(*args, **kwargs)
+
+    def get_labels(self):
+        # The vendor reads and caches the original split first. Extras never enter its label cache.
+        labels = super().get_labels()
+        originals = {str(Path(p).resolve()): i for i, p in enumerate(self.im_files)}
+        expected = {p for p, row in self.index.items() if row["split"] == "train"}
+        if (len(labels) != self.night_mix.base_size or len(originals) != len(labels)
+                or set(originals) != expected):
+            raise ValueError("Night mix requires the complete, unmodified training split")
+        for frame in self.night_mix.frames:
+            path = str(frame.path)
+            if frame.boxes is None:
+                if self.night_mix.arm != "replay" or path not in originals:
+                    raise ValueError("Invalid replay slot")
+                i = originals[path]
+                label = deepcopy(labels[i])
+                label_path = self.label_files[i]
+            else:
+                if self.night_mix.arm != "external" or path in originals:
+                    raise ValueError("Invalid external slot")
+                array = np.asarray(frame.boxes, dtype=np.float32).reshape(-1, 5)
+                label = dict(im_file=path, shape=(720, 1280), cls=array[:, :1].copy(),
+                             bboxes=array[:, 1:].copy(), segments=[], keypoints=None,
+                             normalized=True, bbox_format="xywh")
+                label_path = str(self.night_mix.index_path)
+            self.im_files.append(path)
+            self.label_files.append(label_path)
+            labels.append(label)
+        return labels
+
+    def load_image(self, i, rect_mode=True):
+        if i >= self.night_mix.base_size:
+            from car_smart_assist.data.night_mix import _sha
+
+            frame = self.night_mix.frames[i - self.night_mix.base_size]
+            if self.npy_files[i].exists() or _sha(frame.path) != frame.sha256:
+                raise ValueError("Unverified night image or adjacent image cache")
+        return super().load_image(i, rect_mode)
+
+    def __getitem__(self, item):
+        if item < 0:
+            item += len(self)
+        if not 0 <= item < len(self):
+            raise IndexError(item)
+        extra = item >= self.night_mix.base_size
+        if extra:
+            labels = self.get_image_and_label(item)
+            size = (1080, 1920) if self.night_mix.arm == "replay" else (720, 1280)
+            if tuple(labels["ori_shape"]) != size:
+                raise ValueError("Unexpected original night image dimensions")
+            sample = self.transforms(labels)
+            sample.update(
+                class_supervision=torch.arange(9) < 8,
+                obstacle_roi=torch.ones(sample["img"].shape[-2:], dtype=torch.uint8),
+                source_loss_weight=torch.tensor(self.manifest["classification_loss_weights"]["acdc"]),
+            )
+        else:
+            sample = super().__getitem__(item)
+        sample["night_mix_extra"] = bool(extra)
+        return sample
+
+    @staticmethod
+    def collate_fn(batch):
+        # The vendor increments batch_idx in place. Keep source samples reusable for paired checks.
+        flags, rows = [], []
+        for sample in batch:
+            row = dict(sample)
+            flag = row.pop("night_mix_extra", None)
+            if type(flag) is not bool:
+                raise ValueError("Night mix slot marker missing or invalid")
+            if flag and (not torch.equal(row["class_supervision"], torch.arange(9) < 8)
+                         or not torch.isin(row["cls"], torch.arange(8)).all()):
+                raise ValueError("Night extras can contain only supervised traffic labels")
+            row["batch_idx"] = row["batch_idx"].clone()
+            rows.append(row)
+            flags.append(flag)
+        result = JointDataset.collate_fn(rows)
+        result["night_mix_extra"] = torch.tensor(flags, dtype=torch.bool)
         return result
 
 
@@ -280,7 +374,11 @@ class JointValidator(DeploymentValidator):
         return {key: value[keep] for key, value in result.items()}
 
 
-def joint_trainer(resume_state, foreground_exclusive=True, *, selection_contract, validated_data=None):
+def joint_trainer(resume_state, foreground_exclusive=True, *, selection_contract, validated_data=None,
+                  night_mix=None):
+    expected_mix = ((selection_contract or {}).get("joint_selection") or {}).get("night_mix_v2")
+    if expected_mix != (None if night_mix is None else night_mix.identity):
+        raise ValueError("Night mix contract and training inputs disagree")
     base = detection_trainer_for_resume(resume_state, selection_contract, validated_data=validated_data)
 
     class Trainer(base):
@@ -307,7 +405,10 @@ def joint_trainer(resume_state, foreground_exclusive=True, *, selection_contract
                     if getattr(self.args, name, 0):
                         raise ValueError(f"Joint ROI supervision requires {name}=0")
             args = self.validation_args() if mode == "val" else self.args
-            return JointDataset(
+            mix = night_mix if mode == "train" else None
+            dataset_cls = NightMixDataset if mix is not None else JointDataset
+            return dataset_cls(
+                **({"night_mix": mix} if mix is not None else {}),
                 img_path=img_path,
                 imgsz=args.imgsz,
                 batch_size=batch or args.batch,
@@ -340,7 +441,8 @@ def joint_trainer(resume_state, foreground_exclusive=True, *, selection_contract
         def set_model_attributes(self):
             super().set_model_attributes()
             self.model.criterion = JointDetectionLoss(
-                self.model, self.model.joint_obstacle_class, self.model.joint_foreground_exclusive
+                self.model, self.model.joint_obstacle_class, self.model.joint_foreground_exclusive,
+                require_mix=night_mix is not None,
             )
 
         def get_validator(self):

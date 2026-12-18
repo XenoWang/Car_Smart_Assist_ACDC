@@ -71,6 +71,12 @@ def resolve_training_plan(
         },
         "model_selection_contract": yolo_model_selection_contract(cfg, manifest),
     }
+    if "night_mix_v2" in cfg:
+        from car_smart_assist.data.night_mix_training import load_night_mix
+
+        if fresh and any((run / item).exists() for item in ("weights", "run_metadata.json")):
+            raise ValueError("Use a new run directory for a fresh night mix")
+        plan["night_mix"] = load_night_mix(root, cfg, manifest)
     if fresh:
         if continue_only:
             raise ValueError("--continue 与 --fresh 不能同时使用")
@@ -372,6 +378,12 @@ def main() -> int:
                     plan["resume_state"]["checkpoint_sha256"] if plan["resume_state"] else None
                 ),
             }
+            if "night_mix" in plan:
+                mix = plan["night_mix"]
+                metadata["night_mix_v2"] = {
+                    **mix.identity, "base_samples": mix.base_size,
+                    "extra_samples": len(mix.frames), "samples_per_epoch": mix.base_size + len(mix.frames),
+                }
             if plan.get("no_op"):
                 text = _persist_completed_summary(
                     run / "validation_summary.json", metadata, plan["resume_state"]
@@ -416,6 +428,7 @@ def main() -> int:
                 trainer_class = joint_trainer(
                     plan["resume_state"], cfg.get("joint_foreground_exclusive", True),
                     selection_contract=plan["model_selection_contract"], validated_data=data,
+                    night_mix=plan.get("night_mix"),
                 )
             if plan["resume_state"] is not None:
                 save_metadata(None)
