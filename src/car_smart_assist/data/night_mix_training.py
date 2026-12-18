@@ -28,28 +28,33 @@ class NightMix:
     base_size: int
     frames: tuple[NightFrame, ...]
     pairing: BatchProfiles | None = None
+    obstacle_normalization: str | None = None
 
     @property
     def identity(self):
         size = None if self.pairing is None else self.pairing.batch_size
-        return _identity(self.arm, self.receipt_sha256, size)
+        return _identity(self.arm, self.receipt_sha256, size, self.obstacle_normalization)
 
 
-def _identity(arm, receipt_hash, size=None):
+def _identity(arm, receipt_hash, size=None, normalization=None):
     result = {"adapter": 1, "arm": arm, "receipt_sha256": receipt_hash,
               "extra_obstacle_supervision": False}
     if size is not None:
         result["batching"] = {"mode": "paired_v1", "batch_size": size}
+    if normalization is not None:
+        result["obstacle_normalization"] = normalization
     return result
 
 
 def night_mix_identity(cfg):
     """Absent is the only default. Reject partial, misspelled or ambiguous opt-ins."""
+    if "obstacle_normalization" in cfg:
+        raise ValueError("Place obstacle_normalization under night_mix_v2")
     if "night_mix_v2" not in cfg:
         return None
     options = cfg["night_mix_v2"]
     required = {"arm", "receipt", "receipt_sha256", "intake"}
-    if (not isinstance(options, dict) or set(options) - {"batching"} != required
+    if (not isinstance(options, dict) or set(options) - {"batching", "obstacle_normalization"} != required
             or any(not isinstance(v, str) or not v.strip() for v in options.values())
             or options["arm"] not in ("replay", "external")
             or not re.fullmatch("[0-9a-f]{64}", options["receipt_sha256"])):
@@ -62,7 +67,13 @@ def night_mix_identity(cfg):
         if (options["batching"] != "paired_v1" or options["arm"] != "external"
                 or type(size) is not int or size < 1):
             raise ValueError("paired_v1 requires the external arm and a positive batch size")
-    return _identity(options["arm"], options["receipt_sha256"], size)
+    normalization = options.get("obstacle_normalization")
+    if normalization is not None:
+        from car_smart_assist.perception.obstacle_normalization import MODES
+
+        if normalization not in MODES:
+            raise ValueError("Invalid night_mix_v2 obstacle_normalization")
+    return _identity(options["arm"], options["receipt_sha256"], size, normalization)
 
 
 def _external_frames(index, plan, project, image_root):
@@ -177,4 +188,4 @@ def load_night_mix(root, cfg, manifest) -> NightMix:
             pairing = batch_profiles((replay[r["image"]] for r in refs), selected,
                                      identity["batching"]["batch_size"])
     return NightMix(identity["arm"], identity["receipt_sha256"], plan["project_manifest_sha256"],
-                    index_path, len(base), frames, pairing)
+                    index_path, len(base), frames, pairing, identity.get("obstacle_normalization"))

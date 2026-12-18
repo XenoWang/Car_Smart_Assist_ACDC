@@ -38,9 +38,16 @@ class MaskedClassificationLoss(nn.Module):
 
 
 class JointDetectionLoss:
-    def __init__(self, model, obstacle_class, foreground_exclusive=True, *, require_mix=False):
+    def __init__(self, model, obstacle_class, foreground_exclusive=True, *, require_mix=False,
+                 obstacle_normalization=None):
         from ultralytics.utils.loss import v8DetectionLoss
 
+        if obstacle_normalization is not None:
+            from car_smart_assist.perception.obstacle_normalization import MODES
+
+            if not require_mix or obstacle_class != 8 or obstacle_normalization not in MODES:
+                raise ValueError("Obstacle normalization requires a supported night mix")
+        self.obstacle_normalization = obstacle_normalization
         self.base = v8DetectionLoss(model)
         self.base.bce = MaskedClassificationLoss(foreground_exclusive)
         self.obstacle_class = obstacle_class
@@ -74,6 +81,14 @@ class JointDetectionLoss:
             self.base.bce.valid = valid
             self.base.bce.blocked = blocked
             self.base.bce.weights = batch["source_loss_weight"].to(device)[:, None, None]
+            mode = getattr(self, "obstacle_normalization", None)
+            if mode is not None and extra is not None:
+                from car_smart_assist.perception.obstacle_normalization import normalized_joint_loss
+
+                return normalized_joint_loss(
+                    self.base, predictions, batch, extra.to(device),
+                    coverage[:, self.obstacle_class], self.obstacle_class, mode,
+                )
             return self.base(predictions, batch)
         finally:
             self.base.bce.valid = self.base.bce.weights = self.base.bce.blocked = None

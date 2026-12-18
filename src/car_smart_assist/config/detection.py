@@ -32,7 +32,7 @@ def yolo_model_selection_contract(cfg, manifest):
     if align and not joint:
         raise ValueError("Night grid alignment requires joint supervision")
     mix = None
-    if "night_mix_v2" in cfg:
+    if "night_mix_v2" in cfg or "obstacle_normalization" in cfg:
         from car_smart_assist.data.night_mix_training import night_mix_identity
 
         mix = night_mix_identity(cfg)
@@ -103,7 +103,7 @@ def load_yolo_config(path: Path) -> dict[str, Any]:
         ):
             if name in cfg and not isinstance(cfg[name], bool):
                 raise ValueError(f"YOLO {name} must be boolean")
-        if "night_mix_v2" in cfg:
+        if "night_mix_v2" in cfg or "obstacle_normalization" in cfg:
             from car_smart_assist.data.night_mix_training import night_mix_identity
 
             night_mix_identity(cfg)

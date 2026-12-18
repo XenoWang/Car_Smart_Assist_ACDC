@@ -469,6 +469,7 @@ def joint_trainer(resume_state, foreground_exclusive=True, *, selection_contract
             self.model.criterion = JointDetectionLoss(
                 self.model, self.model.joint_obstacle_class, self.model.joint_foreground_exclusive,
                 require_mix=night_mix is not None,
+                obstacle_normalization=(expected_mix or {}).get("obstacle_normalization"),
             )
 
         def get_validator(self):
