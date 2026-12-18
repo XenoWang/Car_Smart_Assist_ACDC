@@ -6,6 +6,7 @@ from pathlib import Path, PurePosixPath
 import re
 
 from car_smart_assist.data.bdd_night import CLASS_NAMES
+from car_smart_assist.data.night_batching import BatchProfiles, batch_profiles
 from car_smart_assist.data.night_mix import _checked_json, _check_image, _sha, _totals
 from car_smart_assist.data.night_mix_v2 import _anchor, _coarse, _donor, _totals_v2
 
@@ -26,15 +27,20 @@ class NightMix:
     index_path: Path
     base_size: int
     frames: tuple[NightFrame, ...]
+    pairing: BatchProfiles | None = None
 
     @property
     def identity(self):
-        return _identity(self.arm, self.receipt_sha256)
+        size = None if self.pairing is None else self.pairing.batch_size
+        return _identity(self.arm, self.receipt_sha256, size)
 
 
-def _identity(arm, receipt_hash):
-    return {"adapter": 1, "arm": arm, "receipt_sha256": receipt_hash,
-            "extra_obstacle_supervision": False}
+def _identity(arm, receipt_hash, size=None):
+    result = {"adapter": 1, "arm": arm, "receipt_sha256": receipt_hash,
+              "extra_obstacle_supervision": False}
+    if size is not None:
+        result["batching"] = {"mode": "paired_v1", "batch_size": size}
+    return result
 
 
 def night_mix_identity(cfg):
@@ -43,14 +49,20 @@ def night_mix_identity(cfg):
         return None
     options = cfg["night_mix_v2"]
     required = {"arm", "receipt", "receipt_sha256", "intake"}
-    if (not isinstance(options, dict) or set(options) != required
+    if (not isinstance(options, dict) or set(options) - {"batching"} != required
             or any(not isinstance(v, str) or not v.strip() for v in options.values())
             or options["arm"] not in ("replay", "external")
             or not re.fullmatch("[0-9a-f]{64}", options["receipt_sha256"])):
         raise ValueError("night_mix_v2 requires arm (replay/external), receipt, receipt_sha256 and intake")
     if cfg.get("night_grid_alignment", False) or cfg.get("train", {}).get("rect", False):
         raise ValueError("Night mix requires fixed, non-rectangular training without grid shifts")
-    return _identity(options["arm"], options["receipt_sha256"])
+    size = None
+    if "batching" in options:
+        size = cfg.get("train", {}).get("batch")
+        if (options["batching"] != "paired_v1" or options["arm"] != "external"
+                or type(size) is not int or size < 1):
+            raise ValueError("paired_v1 requires the external arm and a positive batch size")
+    return _identity(options["arm"], options["receipt_sha256"], size)
 
 
 def _external_frames(index, plan, project, image_root):
@@ -149,6 +161,7 @@ def load_night_mix(root, cfg, manifest) -> NightMix:
     if (not totals == comparison["replay"] == comparison["second"] == plan["replay_counts"] == plan["v2_counts"]
             or not _totals(list(map(_coarse, native))) == plan["extra_exposure"] == comparison["original_quotas"]):
         raise ValueError("Night mix quotas do not match the accepted comparison")
+    pairing = None
     if identity["arm"] == "replay":
         frames = tuple(NightFrame(project / r["image"], r["sha256"], None) for r in refs)
     else:
@@ -160,5 +173,8 @@ def load_night_mix(root, cfg, manifest) -> NightMix:
             raise ValueError("Selected training annotations no longer match replay exposure")
         frames = tuple(NightFrame(bdd / r["image"], r["sha256"], tuple(_normalized(r)))
                        for r in selected)
+        if "batching" in identity:
+            pairing = batch_profiles((replay[r["image"]] for r in refs), selected,
+                                     identity["batching"]["batch_size"])
     return NightMix(identity["arm"], identity["receipt_sha256"], plan["project_manifest_sha256"],
-                    index_path, len(base), frames)
+                    index_path, len(base), frames, pairing)

@@ -425,6 +425,32 @@ def joint_trainer(resume_state, foreground_exclusive=True, *, selection_contract
                 task="detect",
             )
 
+        def get_dataloader(self, dataset_path, batch_size=16, rank=0, mode="train"):
+            pairing = getattr(night_mix, "pairing", None)
+            if mode != "train" or pairing is None:
+                return super().get_dataloader(dataset_path, batch_size, rank, mode)
+            from ultralytics.data.build import InfiniteDataLoader, PIN_MEMORY, RANK, seed_worker
+
+            from car_smart_assist.data.night_batching import PairedNightSampler
+
+            # Match the pinned 8.3.162 single-process loader. Sharded permutations cannot
+            # preserve the global one-to-one matching or the composition of each batch.
+            if rank != -1 or RANK != -1:
+                raise ValueError("Paired night batching requires single-process training")
+            if batch_size != pairing.batch_size:
+                raise ValueError("Night pairing batch size changed")
+            dataset = self.build_dataset(dataset_path, mode, batch_size)
+            if batch_size > len(dataset):
+                raise ValueError("Night pairing batch size exceeds the dataset")
+            workers = min((os.cpu_count() or 1) // max(torch.cuda.device_count(), 1), self.args.workers)
+            generator = torch.Generator().manual_seed(6148914691236517205 + RANK)
+            sampler = PairedNightSampler(dataset, pairing, generator)
+            return InfiniteDataLoader(
+                dataset=dataset, batch_size=batch_size, sampler=sampler,
+                num_workers=workers, pin_memory=PIN_MEMORY, collate_fn=dataset.collate_fn,
+                worker_init_fn=seed_worker, generator=generator, drop_last=False,
+            )
+
         def get_model(self, cfg=None, weights=None, verbose=True):
             model = super().get_model(cfg, weights, verbose)
             manifest, _ = load_joint_index(self.data)
