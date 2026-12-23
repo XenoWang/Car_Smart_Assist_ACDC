@@ -8,7 +8,7 @@ dynamic = ["version"]
 description = "面向恶劣天气/复杂路况的两阶段驾驶辅助：ACDC 多任务感知 + 自然语言司机提示"
 readme = "README.md"
 requires-python = ">=3.12"
-license = { text = "MIT" }
+license = { file = "LICENSE" }
 keywords = [
     "autonomous-driving",
     "adverse-weather",
@@ -21,7 +21,6 @@ classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3.12",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Scientific/Engineering :: Image Recognition",
