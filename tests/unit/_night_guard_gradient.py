@@ -100,10 +100,10 @@ def point_owner(point, raw_ids, events, raw_id):
     ))
 
 
-def validate_dose(batches, expected):
+def validate_dose(batches, expected, *, arms=ARMS):
     """Verify actual slots and pixels per image, including full-image and empty-label views."""
     seen = set()
-    counts = {a: [0] * 4 for a in ARMS}
+    counts = {a: [0] * 4 for a in arms}
     for t in batches:
         seg = t["segment"]
         if not 0 <= seg < 4 or t["seed"] != ORDER[seg]:
@@ -115,7 +115,7 @@ def validate_dose(batches, expected):
             if key in seen:
                 raise ValueError("Repeated night image within a pass")
             seen.add(key)
-        for a in ARMS:
+        for a in arms:
             views = t[a]["views"]
             if set(views) != {str(j) for j in slots} or t[a]["enabled"] != enabled:
                 raise ValueError("Unmatched slots or early release")
@@ -134,7 +134,7 @@ def validate_dose(batches, expected):
     return counts
 
 
-def attach_windows(records, windows):
+def attach_windows(records, windows, *, arms=ARMS):
     """Keep each path's true factor. Excluded windows never contribute a synthetic zero."""
     lookup = {}
     for w in windows:
@@ -148,7 +148,7 @@ def attach_windows(records, windows):
             raise ValueError("Missing complete window")
         if window is not None and window["phase"] != row["phase"]:
             raise ValueError("Wrong exposure phase")
-        for a in ARMS:
+        for a in arms:
             m = row[a]
             stream = window[a]["mixed"] if window else None
             factor = stream["factor"] if stream and stream["status"] == "ok" else None
@@ -160,7 +160,7 @@ def attach_windows(records, windows):
             m["post"] = None if factor is None else m["raise_l1"] * factor
 
 
-def paired_history(records, original):
+def paired_history(records, original, *, arms=ARMS):
     """Keep a complete, ordered history and independent old membership per exposure."""
     by_key = defaultdict(dict)
     for row in records:
@@ -183,7 +183,7 @@ def paired_history(records, original):
             raise ValueError("Incomplete exposure history")
         rows = [passes[j] for j in range(4)]
         item = dict(image=image, raw_id=i, batches=[r["batch"] for r in rows])
-        for a in ARMS:
+        for a in arms:
             values = [r[a] for r in rows]
             post = [v["post"] for v in values]
             item[a] = dict(
