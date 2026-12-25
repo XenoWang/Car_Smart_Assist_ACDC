@@ -1,7 +1,7 @@
 """Geometry-only fallback for the existing 1152 safe night view. No routing changes."""
 
 import math
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -116,22 +116,23 @@ def _usable(width: float, height: float) -> bool:
     return short > 2 and long < 100 * short
 
 
-def choose_fallback(
+def iter_fallback_candidates(
     items: Sequence[NightAnnotation], *, minimum: float
-) -> tuple[NightView, tuple[tuple[float, str], ...]]:
-    """Try the unchanged 3x rule first, then only the requested lower scales.
+) -> Iterator[tuple[float, NightView | None, str]]:
+    """Yield each rung in priority order. Every crop uses the original canvas.
 
-    Return the selected view and the reason for each visited rung. Eligibility
-    uses all original boxes. Neither detector scores nor grid coverage enter here.
+    A valid 3x pivot ends the search. For lower scales the caller can stop at
+    the first geometric success or ask for the next rung after a center veto.
     """
     if minimum not in SCALES:
         raise ValueError("Unsupported minimum night zoom")
     pivot, reason = choose_safe_pivot(items)
-    trace = [(3.0, reason)]
     if pivot is not None:
-        return NightView(3.0, 2 * pivot[0], 2 * pivot[1]), tuple(trace)
+        yield 3.0, NightView(3.0, 2 * pivot[0], 2 * pivot[1]), reason
+        return
+    yield 3.0, None, reason
     if reason == "no_tiny" or minimum == 3:
-        return NightView(), tuple(trace)
+        return
 
     boxes = [r["canvas"] for r in items]
     x1 = min(b[0] for b in boxes)
@@ -142,20 +143,30 @@ def choose_fallback(
         left = _offset(x1, x2, WIDTH, scale)
         top = _offset(y1, y2, HEIGHT, scale)
         if left is None or top is None:
-            trace.append((scale, "no_window"))
+            yield scale, None, "no_window"
             continue
         view = NightView(scale, left, top)
         projected = [view.project(b) for b in boxes]
         if not all(_usable(r - x, b - y) for x, y, r, b in projected):
-            trace.append((scale, "size_or_aspect"))
+            yield scale, None, "size_or_aspect"
             continue
         # Borderline small boxes must also survive actual float32 xywh storage.
         encoded = normalized_boxes(projected) * WIDTH
         half = encoded[:, 2:] / 2
         sides = (encoded[:, :2] + half) - (encoded[:, :2] - half)
         if not all(_usable(float(w), float(h)) for w, h in sides):
-            trace.append((scale, "float32_filter"))
+            yield scale, None, "float32_filter"
             continue
-        trace.append((scale, "zoom"))
-        return view, tuple(trace)
+        yield scale, view, "zoom"
+
+
+def choose_fallback(
+    items: Sequence[NightAnnotation], *, minimum: float
+) -> tuple[NightView, tuple[tuple[float, str], ...]]:
+    """Select the first geometric success, without any center-based veto."""
+    trace = []
+    for scale, candidate, reason in iter_fallback_candidates(items, minimum=minimum):
+        trace.append((scale, reason))
+        if candidate is not None:
+            return candidate, tuple(trace)
     return NightView(), tuple(trace)

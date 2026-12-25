@@ -6,7 +6,13 @@ from dataclasses import dataclass
 import numpy as np
 
 from .night_safe_zoom import NightAnnotation
-from .night_zoom_fallback import WIDTH, NightView, choose_fallback, normalized_boxes
+from .night_zoom_fallback import (
+    WIDTH,
+    NightView,
+    choose_fallback,
+    iter_fallback_candidates,
+    normalized_boxes,
+)
 
 _STRIDES = (8, 16, 32)
 _EPS = 1e-9  # Same strict inclusion margin as the detector, in canvas pixels.
@@ -50,16 +56,26 @@ def _supported(boxes: np.ndarray) -> np.ndarray:
     return supported
 
 
-def choose_guarded_view(
-    items: Sequence[AlignedNightAnnotation], whole_labels: np.ndarray
-) -> GuardedView:
-    """Select one safe view using only the current image and its training annotations.
+@dataclass(frozen=True)
+class GuardAttempt:
+    """A rejected geometric rung has no candidate. A center veto retains the crop."""
 
-    whole_labels contains float32 [class, cx, cy, width, height] rows in loader
-    order, with normalized coordinates. Filtered raw boxes constrain the crop
-    but cannot veto it for losing a grid center they never had in the loader.
-    """
-    candidate, _ = choose_fallback(items, minimum=1.25)
+    scale: float
+    reason: str
+    candidate: NightView | None
+    lost_ids: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class GuardedFallback:
+    view: NightView
+    attempts: tuple[GuardAttempt, ...]
+
+
+def _protected_items(
+    items: Sequence[AlignedNightAnnotation], whole_labels: np.ndarray
+) -> list[AlignedNightAnnotation]:
+    """Match loader identities once. Never use a rejected view as the next baseline."""
     if (
         whole_labels.ndim != 2
         or whole_labels.shape[1] != 5
@@ -89,15 +105,53 @@ def choose_guarded_view(
     if sorted(index for index, _ in paired) != list(range(len(whole))):
         raise ValueError("Incomplete or duplicate whole-image mapping")
 
-    # The existing 3x branch and the untouched full image have no new gate.
-    if candidate.scale in (1.0, 3.0) or not paired:
-        return GuardedView(candidate, ())
     original = _supported(whole)
-    projected = [candidate.project(item["canvas"]) for _, item in paired]
+    return [item for index, item in paired if original[index]]
+
+
+def _lost_ids(
+    candidate: NightView, protected: Sequence[AlignedNightAnnotation]
+) -> tuple[int, ...]:
+    if candidate.scale in (1.0, 3.0) or not protected:
+        return ()
+    projected = [candidate.project(item["canvas"]) for item in protected]
     after = _supported(_decode(normalized_boxes(projected)))
-    lost = tuple(
-        item["raw_id"]
-        for (index, item), has_center in zip(paired, after, strict=True)
-        if original[index] and not has_center
+    lost = (
+        item["raw_id"] for item, has_center in zip(protected, after, strict=True) if not has_center
     )
-    return GuardedView(candidate, tuple(sorted(lost)))
+    return tuple(sorted(lost))
+
+
+def choose_guarded_view(
+    items: Sequence[AlignedNightAnnotation], whole_labels: np.ndarray
+) -> GuardedView:
+    """Select one safe view using only the current image and its training annotations.
+
+    whole_labels contains float32 [class, cx, cy, width, height] rows in loader
+    order, with normalized coordinates. Filtered raw boxes constrain the crop
+    but cannot veto it for losing a grid center they never had in the loader.
+    """
+    candidate, _ = choose_fallback(items, minimum=1.25)
+    return GuardedView(candidate, _lost_ids(candidate, _protected_items(items, whole_labels)))
+
+
+def choose_guarded_fallback(
+    items: Sequence[AlignedNightAnnotation], whole_labels: np.ndarray
+) -> GuardedFallback:
+    """Return the first eligible crop, or the whole image after exhausting lower rungs.
+
+    Use the same raw annotations and float32 whole-image labels as choose_guarded_view.
+    An original safe 3x selection is final. A veto at a lower scale never changes
+    the reference set of protected labels.
+    """
+    protected = _protected_items(items, whole_labels)
+    attempts = []
+    for scale, candidate, reason in iter_fallback_candidates(items, minimum=1.25):
+        if candidate is None:
+            attempts.append(GuardAttempt(scale, reason, None))
+            continue
+        lost = _lost_ids(candidate, protected)
+        attempts.append(GuardAttempt(scale, "lost_centers" if lost else reason, candidate, lost))
+        if not lost:
+            return GuardedFallback(candidate, tuple(attempts))
+    return GuardedFallback(NightView(), tuple(attempts))
