@@ -84,14 +84,15 @@ def differences(views):
     return result
 
 
-def gate(clocks, index, segment, seed, sealed):
+def gate(clocks, index, segment, seed, sealed, *, sequence=ORDER):
     """Use the live stream state and check against the separately archived pass boundary."""
     first, _, phase = sealed
     if len(clocks) != 6 or any(
         w.start != first or w.next_index != index for w in clocks
     ):
         raise ValueError("Mismatched accumulation state")
-    if index // 515 != segment or not 0 <= segment < 4 or ORDER[segment] != seed:
+    if (len(sequence) != 4 or not 0 <= segment < 4
+            or index // 515 != segment or sequence[segment] != seed):
         raise ValueError("Wrong pass identity")
     on = frontload_enabled(
         batch_index=index, batches_per_pass=515, window_start=first, last_warmup_batch=1545

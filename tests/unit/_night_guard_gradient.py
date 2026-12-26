@@ -100,13 +100,13 @@ def point_owner(point, raw_ids, events, raw_id):
     ))
 
 
-def validate_dose(batches, expected, *, arms=ARMS):
+def validate_dose(batches, expected, *, arms=ARMS, sequence=ORDER):
     """Verify actual slots and pixels per image, including full-image and empty-label views."""
     seen = set()
     counts = {a: [0] * 4 for a in arms}
     for t in batches:
         seg = t["segment"]
-        if not 0 <= seg < 4 or t["seed"] != ORDER[seg]:
+        if len(sequence) != 4 or not 0 <= seg < 4 or t["seed"] != sequence[seg]:
             raise ValueError("Invalid pass identity")
         enabled = seg == 0 or t["phase"] in ("steady", "tail")
         slots = {j for j, image in enumerate(t["items"]) if image in expected}
