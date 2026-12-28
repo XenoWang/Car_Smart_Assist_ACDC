@@ -123,6 +123,16 @@ def lost_and_found_paths(row, dataset):
     return source, roi, instances
 
 
+def validate_box_classes(boxes, allowed):
+    """Check raw IDs before conversion to YOLO text can truncate them."""
+    if not isinstance(boxes, (list, tuple)) or any(
+        not isinstance(box, (list, tuple)) or len(box) != 5
+        or type(box[0]) is not int or box[0] not in allowed
+        for box in boxes
+    ):
+        raise ValueError("Invalid or unsupported detection class for this source")
+
+
 def resolve_joint_manifest(manifest, lost_and_found_root=None):
     """Resolve only an explicit root, retaining the original identity and metadata."""
     if not isinstance(manifest, dict):
@@ -158,8 +168,9 @@ def resolve_joint_manifest(manifest, lost_and_found_root=None):
         if source not in ("acdc", "lost_and_found"):
             raise ValueError("Unknown joint annotation source")
         expected = list(range(known)) if source == "acdc" else [known]
-        if row["supervised_classes"] != expected or any(int(box[0]) not in expected for box in row["boxes"]):
+        if row["supervised_classes"] != expected or any(type(c) is not int for c in row["supervised_classes"]):
             raise ValueError("Joint annotation coverage changed")
+        validate_box_classes(row["boxes"], expected)
         if source == "acdc":
             if not isinstance(row.get("source"), str) or not row["source"]:
                 raise ValueError("ACDC joint rows require their source location")

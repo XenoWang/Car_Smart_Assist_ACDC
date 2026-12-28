@@ -153,11 +153,21 @@ class PerceptionResult:
 
     def _nearest_in_direction(self, direction: TargetDirection) -> TargetObject | None:
         """单次遍历查找最近目标，不创建候选列表。"""
-        return min(
-            (o for o in self.objects if o.direction is direction and o.distance_m is not None),
-            key=lambda o: o.distance_m,
-            default=None,
-        )
+        nearest, limit = None, float("inf")
+        for obj in self.objects:
+            if not isinstance(obj, TargetObject) or not isinstance(obj.direction, str) or obj.direction != direction:
+                continue
+            distance = obj.distance_m
+            if not isinstance(distance, Real) or isinstance(distance, bool):
+                continue
+            try:
+                if not isfinite(distance):
+                    continue
+            except (OverflowError, ValueError):
+                continue
+            if 0 <= distance < limit:
+                nearest, limit = obj, distance
+        return nearest
 
 
 @dataclass

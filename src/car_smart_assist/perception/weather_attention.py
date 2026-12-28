@@ -145,6 +145,16 @@ def load_attention_checkpoint(path: str | Path):
     return payload
 
 
+def checked_probabilities(logits, batch_size: int, attributes: int):
+    """Reject malformed logits before sigmoid can hide infinities or a batch can broadcast."""
+    if not isinstance(logits, torch.Tensor) or logits.shape != (batch_size, attributes):
+        raise ValueError("天气注意力输出形状与批量或属性数量不匹配")
+    values = logits.float()
+    if not torch.isfinite(values).all():
+        raise ValueError("天气注意力输出非有限")
+    return values.sigmoid()
+
+
 class WeatherAttentionPredictor:
     def __init__(self, model, cfg, thresholds, device):
         self.model, self.cfg, self.thresholds, self.device = model, cfg, thresholds, device
@@ -193,9 +203,7 @@ class WeatherAttentionPredictor:
             .div_(255)
         )
         with torch.inference_mode():
-            values = self.model(tensor).float().sigmoid()[0].cpu().numpy()
-        if not np.isfinite(values).all():
-            raise ValueError("天气注意力输出非有限")
+            values = checked_probabilities(self.model(tensor), 1, len(self.cfg.attributes))[0].cpu().numpy()
         probabilities = dict(zip(self.cfg.attributes, map(float, values), strict=True))
         decisions = {name: value >= self.thresholds[name] for name, value in probabilities.items()}
         return WeatherPrediction(

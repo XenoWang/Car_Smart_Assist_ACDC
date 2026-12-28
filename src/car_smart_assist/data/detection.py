@@ -55,6 +55,8 @@ def load_detection_data_config(path: Path) -> dict[str, Any]:
         raise ValueError("integrity_workers must be positive")
     ids = [item["source_id"] for item in cfg["classes"]]
     names = [item["name"] for item in cfg["classes"]]
+    if any(type(source_id) is not int for source_id in ids):
+        raise ValueError("Detection class source IDs must be integers")
     if not ids or len(set(ids)) != len(ids) or len(set(names)) != len(names):
         raise ValueError("Detection classes must have unique source IDs and names")
     if cfg["crowd_policy"] != "exclude_image":
@@ -110,7 +112,11 @@ def read_detection_annotations(
         source_hashes[relative_annotation] = hashlib.sha256(payload).hexdigest()
         document = json.loads(payload)
         actual_names = {row["id"]: row["name"] for row in document["categories"]}
-        if actual_names != expected_names:
+        if (
+            actual_names != expected_names
+            or len(actual_names) != len(document["categories"])
+            or any(type(k) is not int for k in actual_names)
+        ):
             raise ValueError(f"Category IDs/names do not match configured mapping: {path}")
         image_rows = {row["id"]: row for row in document["images"]}
         if len(image_rows) != len(document["images"]):
@@ -121,7 +127,11 @@ def read_detection_annotations(
             if ann["id"] in annotation_ids or ann["image_id"] not in image_rows:
                 raise ValueError(f"Duplicate/orphan annotation in {path}: {ann['id']}")
             annotation_ids.add(ann["id"])
-            if ann["category_id"] not in class_map or ann.get("iscrowd", 0) not in (0, 1):
+            if (
+                type(ann["category_id"]) is not int
+                or ann["category_id"] not in class_map
+                or ann.get("iscrowd", 0) not in (0, 1)
+            ):
                 raise ValueError(f"Invalid annotation class/crowd flag: {ann['id']}")
             annotations[ann["image_id"]].append(ann)
         for image_id, row in image_rows.items():
@@ -364,7 +374,7 @@ def _publish_detection_staging(staging: Path, output: Path, *, empty_identity=No
 def validate_detection_export(
     output: Path, verify_hashes: bool = False, *, lost_and_found_root=None
 ) -> dict[str, int]:
-    from car_smart_assist.data.joint_paths import resolve_joint_manifest
+    from car_smart_assist.data.joint_paths import resolve_joint_manifest, validate_box_classes
 
     manifest = resolve_joint_manifest(
         json.loads((output / "manifest.json").read_text(encoding="utf-8")), lost_and_found_root
@@ -375,6 +385,8 @@ def validate_detection_export(
     counts = Counter()
     expected_lists: dict[str, list[str]] = defaultdict(list)
     for row in manifest["images"]:
+        if not manifest.get("joint_supervision"):
+            validate_box_classes(row["boxes"], range(len(manifest["classes"])))
         split = row["split"]
         for key, registry in (("group", groups), ("sha256", hashes)):
             value = row[key]
@@ -395,12 +407,6 @@ def validate_detection_export(
         if verify_hashes and hashlib.sha256(image_path.read_bytes()).hexdigest() != row["sha256"]:
             raise ValueError(f"Exported image content changed: {image_path}")
         if manifest.get("joint_supervision"):
-            known = manifest["known_class_count"]
-            expected = list(range(known)) if row["dataset"] == "acdc" else [known]
-            if row["supervised_classes"] != expected:
-                raise ValueError("Joint annotation coverage changed")
-            if any(int(box[0]) not in expected for box in row["boxes"]):
-                raise ValueError("Joint labels contain an unsupported class for this source")
             if row["dataset"] == "lost_and_found":
                 roi = Path(row["roi_mask"])
                 instances = roi.with_name(roi.name.removesuffix("_labelTrainIds.png") + "_instanceIds.png")

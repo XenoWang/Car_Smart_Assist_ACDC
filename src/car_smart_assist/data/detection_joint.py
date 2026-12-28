@@ -126,6 +126,13 @@ def _joint_manifest_inputs(root: Path, cfg: dict, *, include_signature=False) ->
         raise ValueError("Classification loss source weights must be positive")
     base_path = root / cfg["acdc_manifest"]
     base = json.loads(base_path.read_text(encoding="utf-8"))
+    # The export validator always reads manifest.json. A configured copy must
+    # describe exactly that export, including numeric types (True == 1 in Python).
+    canonical = base_path.with_name("manifest.json")
+    if base_path != canonical:
+        reference = json.loads(canonical.read_text(encoding="utf-8"))
+        if json.dumps(base, sort_keys=True) != json.dumps(reference, sort_keys=True):
+            raise ValueError(f"Configured acdc_manifest differs from {canonical}: {base_path}")
     validate_detection_export(base_path.parent, verify_hashes=True)
     acdc_sources = {
         "acdc/" + row["source_relative"]: base_path.parent / row["image"]

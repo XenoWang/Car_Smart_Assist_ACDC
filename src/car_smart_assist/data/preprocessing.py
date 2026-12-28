@@ -45,11 +45,16 @@ def load_invalid_entries(manifest_path: str | Path, project_root: str | Path) ->
         return set()
     root = Path(project_root)
     try:
-        entries = json.loads(path.read_text(encoding="utf-8"))["invalid"]
+        document = json.loads(path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, UnicodeError) as exc:
         raise ValueError(
             f"清洗清单损坏: {path}；请重新运行 scripts/clean_data.py 生成清单"
         ) from exc
+    entries = document.get("invalid") if isinstance(document, dict) else None
+    if not isinstance(entries, list) or any(
+        not isinstance(entry, str) or not entry.strip() for entry in entries
+    ):
+        raise ValueError(f"清洗清单损坏: {path}；invalid 必须是非空字符串组成的列表，请重新运行 scripts/clean_data.py")
     invalid = set()
     for entry in entries:
         source, separator, member = entry.partition("::")

@@ -46,7 +46,7 @@ def choose_extension(result, policy):
 
 
 def _samples(root, visibility):
-    from scripts.run_pipeline import build_samples
+    from car_smart_assist.cli.main import build_samples
 
     samples = build_samples(root, visibility)
     if len(samples) != 5:

@@ -108,6 +108,8 @@ YOLO 推理还需要与权重匹配的校准文件，默认位于 `artifacts/rep
 
 ### 运行推理
 
+按上文安装项目后，也可在项目根目录使用 `car-smart-assist --help` 查看推理参数。控制台入口与下方脚本使用同一套推理逻辑。配置、权重和校准文件仍需按项目目录准备。
+
 ```powershell
 # 单张图片，输出结构化 JSON
 .venv\Scripts\python.exe scripts\run_pipeline.py --image "图片路径.png" --json

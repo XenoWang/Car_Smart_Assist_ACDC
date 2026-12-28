@@ -35,6 +35,7 @@ from car_smart_assist.perception.weather import WeatherPredictor, select_device
 from car_smart_assist.perception.weather_attention import (
     WeatherAttention,
     WeatherAttentionPredictor,
+    checked_probabilities,
     ensure_pretrained_weights,
     load_attention_checkpoint,
     optimize_attention_inference,
@@ -175,7 +176,9 @@ def attention_probabilities(model, dataset, cfg, device):
             images = batch_images(dataset, slice(start, stop), device, cfg)
             # 校准、评估和 predict 都用 FP32，避免临界阈值受精度路径影响。
             logits = model(images)
-            output[start:stop] = logits.float().sigmoid().cpu().numpy()
+            output[start:stop] = checked_probabilities(
+                logits, stop - start, len(cfg.attributes)
+            ).cpu().numpy()
     if not np.isfinite(output).all():
         raise ValueError("天气概率包含非有限值")
     return output

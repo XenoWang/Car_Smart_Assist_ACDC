@@ -339,6 +339,10 @@ class InferencePipeline:
             raise RuntimeError(
                 f"门控判定数量不匹配：输入 {len(images)} 帧，得到 {len(verdicts)} 个判定"
             )
+        # Validate the complete batch before exposing any decision to perception.
+        if any(not isinstance(v, VisibilityVerdict) or not isinstance(v.level, VisibilityLevel)
+               for v in verdicts):
+            raise ValueError("能见度门控返回了无效判定或等级")
         return verdicts
 
     # --- 主流程 ---

@@ -80,6 +80,7 @@ def test_rect_pad_joint_roi_uses_actual_intermediate_image_size(monkeypatch):
     dataset.index = {str(image_path): {"roi_mask": True, "supervised_classes": [0], "dataset": "acdc"}}
     dataset.manifest = {"classes": ["obstacle"], "classification_loss_weights": {"acdc": 1.0}}
     dataset.augment = False
+    dataset.night_grid_alignment = False  # The fixture bypasses JointDataset.__init__.
     dataset.imgsz = 960
     monkeypatch.setattr(backend, "native_roi", lambda *_: np.ones((1024, 2048), np.uint8))
     monkeypatch.setattr(backend.JointDataset, "get_image_and_label", lambda _s, _i: {

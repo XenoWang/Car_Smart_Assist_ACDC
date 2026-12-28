@@ -82,6 +82,11 @@ def main() -> int:
             controller.request_stop_file()
             print(f"已请求轮末停止：{controller.path}")
             return 0
+        train = cfg.get("train", {})
+        for key in ("epochs", "batch_size"):
+            if key in train and (type(train[key]) is not int or train[key] <= 0):
+                logging.getLogger(__name__).error("训练参数 %s 必须是正整数", key)
+                return 2
         directory.mkdir(parents=True, exist_ok=True)
         try:
             locks.enter_context(FileLock(str((directory / "run.lock").resolve()), timeout=0, is_singleton=True))

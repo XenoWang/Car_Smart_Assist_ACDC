@@ -84,20 +84,40 @@ def source_identity():
     return {str(path): digest(path) for path in sorted(paths)}
 
 
-def prepare(work, options):
-    """Copy recipes while changing output locations only."""
+def _fresh_recipes(work, options):
+    """Read and render all three recipes before clearing STOP or moving current."""
     sources = {name: (ROOT / getattr(options, name + "_config")).resolve()
                for name in ("weather", "visibility", "detection")}
-    configs = {name: yaml.safe_load(path.read_text(encoding="utf-8"))
-               for name, path in sources.items()}
+    configs, hashes = {}, {}
+    for name, path in sources.items():
+        if path.is_relative_to(work):
+            raise ValueError(f"Source recipe would be moved during archive: {path}")
+        payload = path.read_bytes()
+        configs[name] = yaml.safe_load(payload.decode("utf-8"))
+        hashes[str(path)] = hashlib.sha256(payload).hexdigest()
+    for name, section in (("weather", "weather_attention"), ("visibility", "visibility"),
+                          ("detection", "yolo_detection")):
+        if not isinstance(configs[name], dict) or not isinstance(configs[name].get(section), dict):
+            raise ValueError(f"Expected a {section} mapping in {sources[name]}")
+        train = configs[name][section].get("train", {})
+        if not isinstance(train, dict):
+            raise ValueError(f"Expected a {section}.train mapping")
+        positive = ("epochs", "batch", "imgsz") if name == "detection" else ("epochs", "batch_size")
+        for key in positive:
+            if key in train and (type(train[key]) is not int or train[key] <= 0):
+                raise ValueError(f"{section}.train.{key} must be a positive integer")
     weather = configs["weather"]["weather_attention"]
     # This queue uses the existing default attention route, not SWAD/extension experiments.
+    if not isinstance(weather.get("train"), dict) or not isinstance(weather["train"].get("swad", {}), dict):
+        raise ValueError("Invalid weather_attention training configuration")
     if weather["train"].get("swad", {}).get("enabled") or "continuation" in weather["train"]:
         raise ValueError("Training pipeline requires a standard attention recipe, not a SWAD/extension recipe")
     weather["checkpoint_root"] = str(work / "checkpoints/weather")
     weather["report_dir"] = str(work / "reports/weather")
     weather["report_file"] = str(work / "reports/weather/REPORT.md")
     visibility = configs["visibility"]["visibility"]
+    if not isinstance(visibility.get("report", {}), dict):
+        raise ValueError("Invalid visibility report configuration")
     visibility.setdefault("train", {})["checkpoint_dir"] = str(work / "checkpoints/visibility")
     visibility.setdefault("report", {})["output_dir"] = str(work / "reports/visibility")
     detection = configs["detection"]["yolo_detection"]
@@ -105,10 +125,17 @@ def prepare(work, options):
     detection["name"] = "detection"
     detection["checkpoint"] = str(work / "runs/detection/weights/best.pt")
     detection["calibration_file"] = str(work / "reports/detection/calibration.json")
+    return hashes, {name: yaml.safe_dump(config, allow_unicode=True, sort_keys=False).encode("utf-8")
+                    for name, config in configs.items()}
+
+
+def prepare(work, options, *, recipes=None):
+    """Copy recipes while changing output locations only."""
+    hashes, payloads = recipes if recipes is not None else _fresh_recipes(work, options)
     config_paths = {}
-    for name, config in configs.items():
+    for name, payload in payloads.items():
         path = work / "configs" / (name + ".yaml")
-        write_bytes(path, yaml.safe_dump(config, allow_unicode=True, sort_keys=False).encode("utf-8"))
+        write_bytes(path, payload)
         config_paths[name] = path
     python = ROOT / ".venv/Scripts/python.exe"
     stages = []
@@ -123,7 +150,7 @@ def prepare(work, options):
                                    "--config", str(config_paths[config]), *arguments]})
     state = {"format_version": 1, "status": "READY", "created_utc": timestamp(),
              "sources": source_identity(),
-             "configs": {str(path): digest(path) for path in (*sources.values(), *config_paths.values())},
+             "configs": {**hashes, **{str(path): digest(path) for path in config_paths.values()}},
              "stages": stages, "publication": "not part of this training queue"}
     save_state(work, state)
     return state
@@ -326,6 +353,8 @@ def main(argv=None):
                     verify_identity(state, work)
             elif options.continue_run:
                 raise ValueError("No saved training queue; use --fresh explicitly to start one")
+            if options.fresh:
+                recipes = _fresh_recipes(work, options)
             # Refused checks never remove STOP. Distinguish this invocation's signals
             # and changed markers from stale requests before clearing the old markers.
             if signal_received or any(
@@ -343,7 +372,7 @@ def main(argv=None):
                     archived.parent.mkdir(parents=True, exist_ok=True)
                     os.replace(work, archived)
                 controller.require_running()
-                state = prepare(work, options)
+                state = prepare(work, options, recipes=recipes)
             print(f"Training queue: {work / 'state.json'}; STOP: {controller.path}", flush=True)
             return execute(work, state, controller)
 
